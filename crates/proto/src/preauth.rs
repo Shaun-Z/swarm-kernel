@@ -5,15 +5,17 @@
 //! the connection; schema violations in `hello` or `auth` are `protocol_error`. The
 //! handshake deadline and the unauthenticated-connection cap belong to the transport.
 
+use crate::ext_paseo::serves_extension;
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
+use swarm_kernel_core::ids::{KernelInstanceId, NodeId, SwarmId};
 use swarm_kernel_core::traits::RandomSource;
 
 use crate::envelope::{self, Envelope, Method, encode_error, encode_response};
 use crate::frame::{MAX_FRAME, PRE_AUTH_MAX_FRAME};
 use crate::handshake::{
-    AuthParams, AuthResult, CapabilityName, ClientRole, HelloParams, HelloResult, PrincipalKind,
-    Version, negotiate_capabilities, proof, select_version, transcript, validate_hello,
+    AuthParams, AuthResult, CapabilityName, ClientRole, HelloParams, HelloResult, Principal,
+    PrincipalKind, Version, negotiate_capabilities, proof, select_version, transcript,
+    validate_hello,
 };
 use crate::text::{Bytes32, Str};
 
@@ -43,7 +45,35 @@ impl std::fmt::Debug for KernelHello {
 /// Resolves a bearer token to the principal it was issued to. Implementations compare
 /// tokens in constant time and never log them.
 pub trait TokenVerifier {
-    fn verify(&self, token: &[u8; 32]) -> Option<AuthResult>;
+    fn verify(&self, token: &[u8; 32]) -> Option<Login>;
+
+    /// [`Self::verify`] for a client that logs in as `kind`. A token of another kind is nobody's
+    /// here, and takes the same way to its refusal.
+    fn verify_as(&self, token: &[u8; 32], kind: PrincipalKind) -> Option<Login> {
+        self.verify(token).filter(|l| l.is_a(kind))
+    }
+
+    /// What a token gets for which [`Self::verify_as`] has just found nobody:
+    /// [`KernelError::Unauthenticated`], or [`KernelError::NOT_READ`] for every token while nobody
+    /// can read whose it is.
+    fn refusal(&self) -> KernelError {
+        KernelError::Unauthenticated
+    }
+}
+
+/// What a token stands for. The answer names only the principal (SPEC §5): the number of
+/// Swarms has no limit, and the client reads them with `swarm.list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Login {
+    pub principal: Principal,
+    pub scopes: Vec<Str<SwarmId>>,
+}
+
+impl Login {
+    /// Whether it is a valid principal of `kind`.
+    pub fn is_a(&self, kind: PrincipalKind) -> bool {
+        self.principal.kind == kind && self.principal.is_valid()
+    }
 }
 
 /// The authenticated outcome handed to the post-auth dispatcher.
@@ -52,8 +82,8 @@ pub struct Authenticated {
     pub role: ClientRole,
     /// The negotiated, proof-bound protocol version (SPEC §5, §13.1).
     pub version: Version,
-    pub auth: AuthResult,
-    /// Driver capabilities the kernel accepted (empty for operators).
+    pub auth: Login,
+    /// The capabilities the kernel accepted.
     pub capabilities: Vec<Str<CapabilityName>>,
     pub max_frame: u32,
 }
@@ -66,7 +96,7 @@ pub enum PreAuthStep {
     /// Write `reply` and switch to the post-auth frame limit.
     Authenticated {
         reply: Vec<u8>,
-        session: Authenticated,
+        session: Box<Authenticated>,
     },
     /// Write `reply` if present, then close.
     Close { reply: Option<Vec<u8>> },
@@ -177,11 +207,16 @@ impl PreAuth {
                 .collect();
             return close(Some(id), &KernelError::UnsupportedVersion { supported });
         };
+        let capabilities = negotiate_capabilities(hello.role, &hello.capabilities);
+        // Observers belong to the extension (SPEC §15.12). The refusal comes before any
+        // token, so it says nothing about one.
+        if hello.role == ClientRole::Observer && !serves_extension(&capabilities) {
+            return close(Some(id), &KernelError::Forbidden);
+        }
         let mut nonce = [0u8; 32];
         if random.fill(&mut nonce).is_err() {
             return close(Some(id), &KernelError::Internal);
         }
-        let capabilities = negotiate_capabilities(hello.role, version, &hello.capabilities);
         let mut result = HelloResult {
             version: Str(version),
             kernel_instance_id: Str(self.kernel.instance),
@@ -229,29 +264,26 @@ impl PreAuth {
         let expected = match role {
             ClientRole::Operator => PrincipalKind::Operator,
             ClientRole::Driver => PrincipalKind::Driver,
-            // Defined from 0.2 (SPEC §13.1); reserved in a 0.1 session.
-            ClientRole::Observer if version >= Version::V0_2 => PrincipalKind::Observer,
-            // Reserved (SPEC §5).
-            ClientRole::Session | ClientRole::Observer => {
-                return close(Some(id), &KernelError::Unauthenticated);
-            }
+            ClientRole::Observer => PrincipalKind::Observer,
+            // A session credential (SPEC §15.3).
+            ClientRole::Session => PrincipalKind::Session,
         };
-        let Some(result) = tokens
-            .verify(token)
-            .filter(|r| r.principal.kind == expected && r.principal.is_valid())
-        else {
-            return close(Some(id), &KernelError::Unauthenticated);
+        let Some(login) = tokens.verify_as(token, expected) else {
+            return close(Some(id), &tokens.refusal());
         };
-        match encode_response(id, &result) {
+        let answer = AuthResult {
+            principal: login.principal.clone(),
+        };
+        match encode_response(id, &answer) {
             Ok(reply) => PreAuthStep::Authenticated {
                 reply,
-                session: Authenticated {
+                session: Box::new(Authenticated {
                     role,
                     version,
-                    auth: result,
+                    auth: login,
                     capabilities,
                     max_frame: self.kernel.max_frame,
-                },
+                }),
             },
             Err(e) => close(Some(id), &e),
         }
@@ -283,21 +315,25 @@ mod tests {
 
     struct OneToken;
     impl TokenVerifier for OneToken {
-        fn verify(&self, token: &[u8; 32]) -> Option<AuthResult> {
-            (token == &[0x33; 32]).then(|| AuthResult {
-                principal: Principal {
-                    kind: PrincipalKind::Driver,
-                    id: "drv_0123456789ABCDEFGHJKMNPQRS".into(),
-                    operator: None,
-                },
+        fn verify(&self, token: &[u8; 32]) -> Option<Login> {
+            (token == &[0x33; 32]).then(|| Login {
+                principal: Principal::new(
+                    PrincipalKind::Driver,
+                    "drv_0123456789ABCDEFGHJKMNPQRS".into(),
+                    None,
+                ),
                 scopes: vec![Str(SwarmId::from_u128(1))],
             })
         }
     }
 
     fn kernel() -> PreAuth {
+        kernel_of(vec![Version::V0_4])
+    }
+
+    fn kernel_of(versions: Vec<Version>) -> PreAuth {
         PreAuth::new(KernelHello {
-            versions: vec![Version::V0_1],
+            versions,
             instance: KernelInstanceId::from_u128(5),
             node: NodeId::from_u128(6),
             max_frame: MAX_FRAME,
@@ -311,7 +347,7 @@ mod tests {
     }
 
     fn hello(role: &str) -> Value {
-        json!({"id":1,"method":"hello","params":{"versions":["0.1"],"role":role,"capabilities":["ack"],"client_nonce":"ERERERERERERERERERERERERERERERERERERERERERE"}})
+        json!({"id":1,"method":"hello","params":{"versions":["0.4"],"role":role,"capabilities":["ack"],"client_nonce":"ERERERERERERERERERERERERERERERERERERERERERE"}})
     }
 
     fn error_code(step: &PreAuthStep) -> Option<String> {
@@ -366,7 +402,7 @@ mod tests {
             Some("protocol_error")
         );
         let mut old = hello("driver");
-        old["params"]["versions"] = json!(["0.0"]);
+        old["params"]["versions"] = json!(["0.0", "0.1", "0.2", "0.3"]);
         assert_eq!(
             error_code(&send(&mut kernel(), old)).as_deref(),
             Some("unsupported_version")
@@ -421,10 +457,51 @@ mod tests {
         );
     }
 
+    /// SPEC §15.1, §15.12: who gets the echo, and that an observer needs it. It is refused
+    /// before `auth`, so the answer says nothing about a token.
+    #[test]
+    fn the_extension_echo_and_the_observer() {
+        for role in ["operator", "driver", "observer", "session"] {
+            for asked in [true, false] {
+                let case = format!("{role} asked {asked}");
+                let mut k = kernel();
+                let mut h = hello(role);
+                h["params"]["capabilities"] = match asked {
+                    true => json!(["ext.paseo"]),
+                    false => json!([]),
+                };
+                let step = send(&mut k, h);
+                let given = asked && role != "session";
+                if role == "observer" && !given {
+                    assert_eq!(error_code(&step).as_deref(), Some("forbidden"), "{case}");
+                    // Closed: a token that follows is not looked at.
+                    for token in ["MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM", "x"] {
+                        let auth = json!({"id":2,"method":"auth","params":{"token":token}});
+                        assert_eq!(
+                            send(&mut k, auth),
+                            PreAuthStep::Close { reply: None },
+                            "{case}"
+                        );
+                    }
+                    continue;
+                }
+                let PreAuthStep::Continue { reply } = step else {
+                    panic!("{case}: {step:?}")
+                };
+                let reply: Value = serde_json::from_slice(&reply).unwrap();
+                let echoed = &reply["result"]["capabilities"];
+                let echo = echoed
+                    .as_array()
+                    .is_some_and(|c| c.contains(&json!("ext.paseo")));
+                assert_eq!(echo, given, "{case}: {reply}");
+            }
+        }
+    }
+
     #[test]
     fn rejects_out_of_range_max_frame() {
         let mut cfg = KernelHello {
-            versions: vec![Version::V0_1],
+            versions: vec![Version::V0_4],
             instance: KernelInstanceId::from_u128(1),
             node: NodeId::from_u128(1),
             max_frame: 16_383,

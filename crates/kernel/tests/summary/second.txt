@@ -1,0 +1,31 @@
+Approve this kernel request?
+  operator:       op_0123456789ABCDEFGHJKMNPQRS
+  kind:           operation
+  method:         policy.commit
+  operation_id:   "o"
+  swarm:          swarm_0123456789ABCDEFGHJKMNPQRS title (none recorded)
+  authority:      native
+  revision:       1 -> 2
+  removed:        1
+    "lead" role "o" pool "claude" grants: "team.message" unscoped
+  changed:        1
+    "bob"
+      grants before: default rules: team.message, shell, web.search, web.fetch, files.read, files.write (unscoped)
+      grants after: none
+  coming back:    0
+  adopted:        0
+  added:          0
+  unchanged:      0 members
+  other Roles:    unchanged
+  contact_members: unchanged
+  orchestrator:   changed
+    before: "lead" (display only)
+    after:  (none) (display only)
+  pool caps:      unchanged
+  expiry_minutes: unchanged
+  spawn_policy:   unchanged
+  plan:           (none)
+  publication:    (none)
+  workspace:      (none)
+  digest:         sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd (given by the caller, not checked by the kernel)
+  in short:       removed 1, ended with them now 0, changed 1, coming back 0, adopted 0, added 0, plan entries 0

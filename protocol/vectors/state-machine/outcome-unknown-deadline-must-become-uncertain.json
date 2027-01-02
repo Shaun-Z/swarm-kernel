@@ -2,7 +2,7 @@
   "id": "state-machine-outcome-unknown-deadline-must-become-uncertain",
   "spec_section": "7.1, 8",
   "applies_to": "kernel",
-  "description": "Mandatory #41 sequence: kernel restart + 60,000 ms grace expiry moves idempotent-driver dispatching back to queued with outcome_unknown=true; passing deadline MUST transition queued -> uncertain, NEVER expired. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-008, ATK-016]",
+  "description": "Mandatory #41 sequence: a kernel restart moves idempotent-driver dispatching back to queued with outcome_unknown=true; passing deadline MUST transition queued -> uncertain, NEVER expired. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-008, ATK-016]",
   "input": {
     "driver_capabilities": [
       "ack",
@@ -16,7 +16,7 @@
     },
     "operations": [
       {
-        "op": "kernel_restart_and_grace_elapsed"
+        "op": "kernel_restart"
       },
       {
         "op": "deadline_elapsed"

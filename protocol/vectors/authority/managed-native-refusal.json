@@ -2,11 +2,11 @@
   "id": "authority-managed-native-refusal",
   "spec_section": "14.2",
   "applies_to": "kernel",
-  "description": "SPEC \u00a714.2 \u2014 a managed native Swarm refuses retained Driver work: 0.2 bare forbidden, 0.3 conflict/not_kernel_primary; operator reads work. [ATK-027]",
+  "description": "SPEC §14.2 — a managed native Swarm refuses retained Driver work with conflict/not_kernel_authority; operator reads work. [ATK-027]",
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -26,21 +26,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -53,6 +53,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver_a": {
@@ -130,24 +133,6 @@
     },
     "steps": [
       {
-        "name": "low",
-        "version": "0.2",
-        "caller": "driver_a",
-        "method": "message.send",
-        "params": {
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
-          "from": {
-            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
-            "epoch": 1
-          },
-          "to": "bob",
-          "thread_id": "t1",
-          "summary": "s",
-          "body": "b",
-          "idempotency_key": "k-low"
-        }
-      },
-      {
         "name": "high",
         "caller": "driver_a",
         "method": "message.send",
@@ -172,7 +157,6 @@
       },
       {
         "name": "op_read",
-        "version": "0.2",
         "method": "message.list",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
@@ -193,7 +177,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 1,
-          "expected_mode_revision": 2,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-attach"
         }
       }
@@ -202,14 +188,9 @@
   "expected": {
     "step_expectations": [
       {
-        "name": "low",
-        "error_code": "forbidden",
-        "error_data_absent": true
-      },
-      {
         "name": "high",
         "error_code": "conflict",
-        "error_reason": "not_kernel_primary"
+        "error_reason": "not_kernel_authority"
       },
       {
         "name": "lease",
@@ -232,7 +213,7 @@
       {
         "name": "attach",
         "error_code": "conflict",
-        "error_reason": "not_kernel_primary"
+        "error_reason": "not_kernel_authority"
       }
     ]
   }

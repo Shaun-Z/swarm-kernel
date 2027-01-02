@@ -6,7 +6,7 @@
   "input": {
     "context": {
       "hello_completed": true,
-      "version": "0.1",
+      "version": "0.4",
       "role": "driver",
       "revoked_or_unknown_token": true
     },

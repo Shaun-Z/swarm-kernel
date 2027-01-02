@@ -70,13 +70,13 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "orchestrator"}],
                 "members": [
-                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                    {"member_id": "bob", "role_id": "orchestrator", "provider": "claude"}],
-                "concurrency": {"per_provider": {}, "expiry_minutes": 30}
+                    {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                    {"member_id": "bob", "role_id": "orchestrator", "pool": "claude"}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}
             },
             "policy_revision": 4,
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
@@ -97,7 +97,7 @@ mod tests {
                 "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1},
                 "state": "queued", "outcome_unknown": false, "lease_epoch": 0,
                 "lease_open": false, "expires_at_utc_ms": NOW + 1_800_000}],
-            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+            "lineage": [{"member_id": "kid", "parent_member_id": "lead", "pool": "codex",
                 "depth": 1, "state": "admitted", "grants": []}],
             "intents": [{"intent_id": "int_0123456789ABCDEFGHJKMNPQRS", "kind": "create",
                 "member_id": "kid", "generation": 1, "origin": "spawn", "replay_key": "rk",
@@ -280,7 +280,7 @@ mod tests {
             &mut term,
             &parsed,
             &rcpt,
-            WallMs(NOW + 1000),
+            &|| WallMs(NOW + 1000),
             &mut |p, bytes| std::fs::write(p, bytes).map_err(|e| e.to_string()),
         )
         .unwrap();
@@ -322,7 +322,7 @@ mod tests {
                 &mut empty_term,
                 &parsed,
                 &rcpt,
-                WallMs(NOW + 1000),
+                &|| WallMs(NOW + 1000),
                 &mut |p, bytes| std::fs::write(p, bytes).map_err(|e| e.to_string()),
             )
             .expect_err("must fail");
@@ -346,18 +346,24 @@ mod tests {
 
         let h = harness(&fixture());
         let home = Home::crashed(&h);
-        {
-            let s = SqliteStore::open(&home.path, Arc::new(NoFaults)).unwrap();
-            s.back_to_v11().unwrap();
-        }
+        let sql = |sql: &str| {
+            let c = rusqlite::Connection::open(home.ledger()).unwrap();
+            c.execute_batch(sql).unwrap();
+        };
+        // The number of an older schema on the tables of this one.
+        sql("PRAGMA user_version = 11");
         let before_v11 = home.bytes();
         let req_v11 = home.root.join("v11.json");
         let r_v11 = home.prepare(OTHER, "off", "op-v11", &req_v11);
         assert!(!r_v11.status.success());
-        assert!(String::from_utf8_lossy(&r_v11.stderr).contains("principal list"));
+        assert!(String::from_utf8_lossy(&r_v11.stderr).contains("corrupt_store"));
         assert_eq!(home.bytes(), before_v11);
         assert!(!req_v11.exists());
-        assert!(home.run(&["principal", "list"]).status.success());
+        assert!(!home.run(&["principal", "list"]).status.success());
+        sql(&format!(
+            "PRAGMA user_version = {}",
+            swarm_kernel_store::SCHEMA_VERSION
+        ));
         let req_ok = home.root.join("ok.json");
         assert!(
             home.prepare(SWARM, "off", "op-v11", &req_ok)

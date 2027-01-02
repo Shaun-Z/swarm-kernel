@@ -39,22 +39,22 @@ fn fixture() -> Value {
     json!({
         "clock": {"now_utc_ms": NOW},
         "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
             "roles": [
                 {"role_id": "orchestrator"},
                 {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}
             ],
             "members": [
-                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                {"member_id": "bob", "role_id": "worker", "provider": "codex"}
+                {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                {"member_id": "bob", "role_id": "worker", "pool": "codex"}
             ],
-            "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
+            "concurrency": {"pools": {"claude": 1, "codex": 4}, "expiry_minutes": 30}
         },
         "principals": {
-            "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER]},
-            "operator_b": {"kind": "operator", "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
+            "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER], "capabilities": ["ext.paseo"]},
+            "operator_b": {"kind": "operator", "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM], "capabilities": ["ext.paseo"]},
             "driver": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]}
         },
         "messages": [{
@@ -116,8 +116,6 @@ fn a_passphrase_operator_needs_a_grant_and_consumes_it_once() {
     run(
         json!({"fixture": f, "steps": [
             resolve("without", "res-0"),
-            {"name": "low", "version": "0.2", "caller": "operator", "method": "delivery.resolve",
-                "params": resolve_params("res-0")},
             resolve("with", "res-1"),
             // A retry of the committed operation replays it and needs no grant.
             resolve("retry", "res-1"),
@@ -128,7 +126,6 @@ fn a_passphrase_operator_needs_a_grant_and_consumes_it_once() {
         json!({
             "step_expectations": [
                 {"name": "without", "error_code": "forbidden", "error_reason": "approval_required"},
-                {"name": "low", "error_code": "forbidden", "error_data_absent": true},
                 {"name": "with", "result_fields": {"state": "failed"}},
                 {"name": "retry", "same_result_as": "with"},
                 {"name": "other_operator", "result_fields": {"revision": 1}}
@@ -241,18 +238,18 @@ fn switched_swarms_gate_every_operator() {
 
 #[test]
 fn read_grants_cover_the_read_set_of_one_swarm_and_are_multi_use() {
-    let read = |swarm: &str| json!({"operator": "operator", "kind": "read", "method": "shadow.windows", "swarm_id": swarm});
-    let windows = |name: &str, swarm: &str| json!({"name": name, "caller": "operator", "method": "shadow.windows", "params": {"swarm_id": swarm}});
+    let read = |swarm: &str| json!({"operator": "operator", "kind": "read", "method": "paseo.shadow.windows", "swarm_id": swarm});
+    let windows = |name: &str, swarm: &str| json!({"name": name, "caller": "operator", "method": "paseo.shadow.windows", "params": {"swarm_id": swarm}});
     let f = with(passphrase(), "grants", json!([read(SWARM)]));
     run(
         json!({"fixture": f, "steps": [
             windows("first", SWARM),
             windows("second", SWARM),
-            {"name": "stages", "caller": "operator", "method": "shadow.stages", "params": {"swarm_id": SWARM}},
+            {"name": "stages", "caller": "operator", "method": "paseo.shadow.stages", "params": {"swarm_id": SWARM}},
             windows("other_swarm", OTHER),
             // A read grant never authorizes an operation.
             resolve("write", "res-1"),
-            {"name": "unknown_swarm", "caller": "operator", "method": "shadow.windows",
+            {"name": "unknown_swarm", "caller": "operator", "method": "paseo.shadow.windows",
                 "params": {"swarm_id": "swarm_7123456789ABCDEFGHJKMNPQRS"}}
         ]}),
         json!({
@@ -271,7 +268,10 @@ fn read_grants_cover_the_read_set_of_one_swarm_and_are_multi_use() {
 
 #[test]
 fn a_restart_purges_grants_of_the_previous_instance() {
-    let f = with(passphrase(), "grants", json!([grant_for("res-1")]));
+    // The delivery is one that only a Swarm under the kernel has.
+    let kernel = json!({SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}});
+    let f = with(passphrase(), "authority", kernel);
+    let f = with(f, "grants", json!([grant_for("res-1")]));
     run(
         json!({"fixture": f, "steps": [
             {"name": "restart", "restart": true},
@@ -293,15 +293,15 @@ fn register_by_a_passphrase_operator_needs_a_grant() {
     let f = with(
         passphrase(),
         "grants",
-        json!([{"operator": "operator", "kind": "operation", "method": "swarm.register",
-            "operation_id": "reg-1", "request": {"method": "swarm.register", "params": params}}]),
+        json!([{"operator": "operator", "kind": "operation", "method": "paseo.swarm.register",
+            "operation_id": "reg-1", "request": {"method": "paseo.swarm.register", "params": params}}]),
     );
     run(
         json!({"fixture": f, "steps": [
-            {"name": "without", "caller": "operator", "method": "swarm.register",
+            {"name": "without", "caller": "operator", "method": "paseo.swarm.register",
                 "params": {"locator": "/p", "team_id": "team-x", "operation_id": "reg-0"}},
-            {"name": "with", "caller": "operator", "method": "swarm.register", "params": params},
-            {"name": "no_passphrase", "caller": "operator_b", "method": "swarm.register",
+            {"name": "with", "caller": "operator", "method": "paseo.swarm.register", "params": params},
+            {"name": "no_passphrase", "caller": "operator_b", "method": "paseo.swarm.register",
                 "params": {"locator": "/q", "team_id": "team-y", "operation_id": "reg-2"}}
         ]}),
         json!({
@@ -311,9 +311,9 @@ fn register_by_a_passphrase_operator_needs_a_grant() {
                 {"name": "no_passphrase", "result_fields": {"created": true}}
             ],
             "operation_auth": [
-                {"caller": "operator", "method": "swarm.register", "operation_id": "reg-1",
+                {"caller": "operator", "method": "paseo.swarm.register", "operation_id": "reg-1",
                     "auth_method": "token+passphrase", "grant_id": G1},
-                {"caller": "operator_b", "method": "swarm.register", "operation_id": "reg-2",
+                {"caller": "operator_b", "method": "paseo.swarm.register", "operation_id": "reg-2",
                     "auth_method": "token"}
             ]
         }),
@@ -321,7 +321,7 @@ fn register_by_a_passphrase_operator_needs_a_grant() {
 }
 
 /// A grant authorizes only the method, Swarm and operation it was issued for, even
-/// when its stored digest matches the request: a `swarm.register` grant (no Swarm)
+/// when its stored digest matches the request: a `paseo.swarm.register` grant (no Swarm)
 /// never authorizes `delivery.resolve`, and a grant for another Swarm or another
 /// operation_id never matches.
 #[test]
@@ -331,7 +331,7 @@ fn a_grant_never_authorizes_another_method_swarm_or_operation() {
         passphrase(),
         "grants",
         json!([
-            {"operator": "operator", "kind": "operation", "method": "swarm.register",
+            {"operator": "operator", "kind": "operation", "method": "paseo.swarm.register",
                 "operation_id": "res-1", "request": request},
             {"operator": "operator", "kind": "operation", "method": "delivery.resolve",
                 "swarm_id": "swarm_7123456789ABCDEFGHJKMNPQRS", "operation_id": "res-1",

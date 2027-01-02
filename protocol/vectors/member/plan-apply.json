@@ -6,8 +6,11 @@
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
+        "contact_members": [
+          "lead"
+        ],
         "roles": [
           {
             "role_id": "orchestrator",
@@ -18,6 +21,9 @@
               {
                 "capability": "team.message",
                 "scope": "*"
+              },
+              {
+                "capability": "swarm.terminate"
               }
             ]
           },
@@ -35,21 +41,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -59,7 +65,7 @@
           "auto_approve": true,
           "max_generated_members": 6,
           "max_depth": 2,
-          "allowed_providers": [
+          "allowed_pools": [
             "codex"
           ]
         }
@@ -77,6 +83,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver_a": {
@@ -87,7 +96,8 @@
           ],
           "capabilities": [
             "ack",
-            "lifecycle"
+            "lifecycle",
+            "ext.paseo"
           ]
         },
         "driver_plain": {
@@ -97,7 +107,8 @@
             "swarm_0123456789ABCDEFGHJKMNPQRS"
           ],
           "capabilities": [
-            "ack"
+            "ack",
+            "ext.paseo"
           ]
         }
       },
@@ -167,8 +178,11 @@
               "expected_revision": 1,
               "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
               "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
+                "contact_members": [
+                  "lead"
+                ],
                 "roles": [
                   {
                     "role_id": "orchestrator",
@@ -179,6 +193,9 @@
                       {
                         "capability": "team.message",
                         "scope": "*"
+                      },
+                      {
+                        "capability": "swarm.terminate"
                       }
                     ]
                   },
@@ -196,21 +213,21 @@
                   {
                     "member_id": "lead",
                     "role_id": "orchestrator",
-                    "provider": "claude"
+                    "pool": "claude"
                   },
                   {
                     "member_id": "alice",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   },
                   {
                     "member_id": "carol",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   }
                 ],
                 "concurrency": {
-                  "per_provider": {
+                  "pools": {
                     "claude": 1,
                     "codex": 4
                   },
@@ -220,7 +237,7 @@
                   "auto_approve": true,
                   "max_generated_members": 6,
                   "max_depth": 2,
-                  "allowed_providers": [
+                  "allowed_pools": [
                     "codex"
                   ]
                 }
@@ -242,8 +259,11 @@
               "expected_revision": 1,
               "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
               "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
+                "contact_members": [
+                  "lead"
+                ],
                 "roles": [
                   {
                     "role_id": "orchestrator",
@@ -254,6 +274,9 @@
                       {
                         "capability": "team.message",
                         "scope": "*"
+                      },
+                      {
+                        "capability": "swarm.terminate"
                       }
                     ]
                   },
@@ -271,21 +294,21 @@
                   {
                     "member_id": "lead",
                     "role_id": "orchestrator",
-                    "provider": "claude"
+                    "pool": "claude"
                   },
                   {
                     "member_id": "alice",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   },
                   {
                     "member_id": "carol",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   }
                 ],
                 "concurrency": {
-                  "per_provider": {
+                  "pools": {
                     "claude": 1,
                     "codex": 4
                   },
@@ -295,7 +318,7 @@
                   "auto_approve": true,
                   "max_generated_members": 6,
                   "max_depth": 2,
-                  "allowed_providers": [
+                  "allowed_pools": [
                     "codex"
                   ]
                 }
@@ -305,6 +328,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -312,6 +336,7 @@
               ],
               "publication": {
                 "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "binding_kind": "paseo",
                 "replay_key": "rk-pub"
               }
             }
@@ -330,8 +355,11 @@
               "expected_revision": 1,
               "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
               "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
+                "contact_members": [
+                  "lead"
+                ],
                 "roles": [
                   {
                     "role_id": "orchestrator",
@@ -342,6 +370,9 @@
                       {
                         "capability": "team.message",
                         "scope": "*"
+                      },
+                      {
+                        "capability": "swarm.terminate"
                       }
                     ]
                   },
@@ -359,21 +390,21 @@
                   {
                     "member_id": "lead",
                     "role_id": "orchestrator",
-                    "provider": "claude"
+                    "pool": "claude"
                   },
                   {
                     "member_id": "alice",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   },
                   {
                     "member_id": "carol",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   }
                 ],
                 "concurrency": {
-                  "per_provider": {
+                  "pools": {
                     "claude": 1,
                     "codex": 4
                   },
@@ -383,7 +414,7 @@
                   "auto_approve": true,
                   "max_generated_members": 6,
                   "max_depth": 2,
-                  "allowed_providers": [
+                  "allowed_pools": [
                     "codex"
                   ]
                 }
@@ -393,6 +424,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -409,6 +441,7 @@
                 {
                   "action": "create",
                   "member_id": "alice",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-alice"
@@ -416,6 +449,7 @@
               ],
               "publication": {
                 "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "binding_kind": "paseo",
                 "replay_key": "rk-pub"
               }
             }
@@ -434,8 +468,11 @@
               "expected_revision": 1,
               "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
               "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
+                "contact_members": [
+                  "lead"
+                ],
                 "roles": [
                   {
                     "role_id": "orchestrator",
@@ -446,6 +483,9 @@
                       {
                         "capability": "team.message",
                         "scope": "*"
+                      },
+                      {
+                        "capability": "swarm.terminate"
                       }
                     ]
                   },
@@ -463,21 +503,21 @@
                   {
                     "member_id": "lead",
                     "role_id": "orchestrator",
-                    "provider": "claude"
+                    "pool": "claude"
                   },
                   {
                     "member_id": "alice",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   },
                   {
                     "member_id": "carol",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   }
                 ],
                 "concurrency": {
-                  "per_provider": {
+                  "pools": {
                     "claude": 1,
                     "codex": 4
                   },
@@ -487,7 +527,7 @@
                   "auto_approve": true,
                   "max_generated_members": 6,
                   "max_depth": 2,
-                  "allowed_providers": [
+                  "allowed_pools": [
                     "codex"
                   ]
                 }
@@ -497,6 +537,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -513,6 +554,7 @@
               ],
               "publication": {
                 "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "binding_kind": "paseo",
                 "replay_key": "rk-pub"
               }
             }
@@ -531,8 +573,11 @@
               "expected_revision": 1,
               "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
               "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
+                "contact_members": [
+                  "lead"
+                ],
                 "roles": [
                   {
                     "role_id": "orchestrator",
@@ -543,6 +588,9 @@
                       {
                         "capability": "team.message",
                         "scope": "*"
+                      },
+                      {
+                        "capability": "swarm.terminate"
                       }
                     ]
                   },
@@ -560,21 +608,21 @@
                   {
                     "member_id": "lead",
                     "role_id": "orchestrator",
-                    "provider": "claude"
+                    "pool": "claude"
                   },
                   {
                     "member_id": "alice",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   },
                   {
                     "member_id": "carol",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   }
                 ],
                 "concurrency": {
-                  "per_provider": {
+                  "pools": {
                     "claude": 1,
                     "codex": 4
                   },
@@ -584,7 +632,7 @@
                   "auto_approve": true,
                   "max_generated_members": 6,
                   "max_depth": 2,
-                  "allowed_providers": [
+                  "allowed_pools": [
                     "codex"
                   ]
                 }
@@ -594,6 +642,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -601,6 +650,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -608,6 +658,7 @@
               ],
               "publication": {
                 "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "binding_kind": "paseo",
                 "replay_key": "rk-pub"
               }
             }
@@ -626,8 +677,11 @@
               "expected_revision": 1,
               "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
               "policy": {
-                "format": 1,
+                "format": 2,
                 "orchestrator_member_id": "lead",
+                "contact_members": [
+                  "lead"
+                ],
                 "roles": [
                   {
                     "role_id": "orchestrator",
@@ -638,6 +692,9 @@
                       {
                         "capability": "team.message",
                         "scope": "*"
+                      },
+                      {
+                        "capability": "swarm.terminate"
                       }
                     ]
                   },
@@ -655,21 +712,21 @@
                   {
                     "member_id": "lead",
                     "role_id": "orchestrator",
-                    "provider": "claude"
+                    "pool": "claude"
                   },
                   {
                     "member_id": "alice",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   },
                   {
                     "member_id": "carol",
                     "role_id": "worker",
-                    "provider": "codex"
+                    "pool": "codex"
                   }
                 ],
                 "concurrency": {
-                  "per_provider": {
+                  "pools": {
                     "claude": 1,
                     "codex": 4
                   },
@@ -679,7 +736,7 @@
                   "auto_approve": true,
                   "max_generated_members": 6,
                   "max_depth": 2,
-                  "allowed_providers": [
+                  "allowed_pools": [
                     "codex"
                   ]
                 }
@@ -689,6 +746,7 @@
                 {
                   "action": "create",
                   "member_id": "carol",
+                  "binding_kind": "paseo",
                   "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                   "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "replay_key": "rk-c-carol"
@@ -705,6 +763,7 @@
                 {
                   "action": "reset",
                   "member_id": "alice",
+                  "binding_kind": "paseo",
                   "expected_session": {
                     "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
                     "epoch": 1
@@ -716,6 +775,7 @@
               ],
               "publication": {
                 "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "binding_kind": "paseo",
                 "replay_key": "rk-pub"
               }
             }
@@ -734,8 +794,11 @@
           "expected_revision": 1,
           "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
+            "contact_members": [
+              "lead"
+            ],
             "roles": [
               {
                 "role_id": "orchestrator",
@@ -746,6 +809,9 @@
                   {
                     "capability": "team.message",
                     "scope": "*"
+                  },
+                  {
+                    "capability": "swarm.terminate"
                   }
                 ]
               },
@@ -763,21 +829,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "carol",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 4
               },
@@ -787,7 +853,7 @@
               "auto_approve": true,
               "max_generated_members": 6,
               "max_depth": 2,
-              "allowed_providers": [
+              "allowed_pools": [
                 "codex"
               ]
             }
@@ -804,8 +870,11 @@
           "expected_revision": 1,
           "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
+            "contact_members": [
+              "lead"
+            ],
             "roles": [
               {
                 "role_id": "orchestrator",
@@ -816,6 +885,9 @@
                   {
                     "capability": "team.message",
                     "scope": "*"
+                  },
+                  {
+                    "capability": "swarm.terminate"
                   }
                 ]
               },
@@ -833,21 +905,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "carol",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 4
               },
@@ -857,7 +929,7 @@
               "auto_approve": true,
               "max_generated_members": 6,
               "max_depth": 2,
-              "allowed_providers": [
+              "allowed_pools": [
                 "codex"
               ]
             }
@@ -867,6 +939,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -874,6 +947,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -887,8 +961,11 @@
           "expected_revision": 1,
           "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
+            "contact_members": [
+              "lead"
+            ],
             "roles": [
               {
                 "role_id": "orchestrator",
@@ -899,6 +976,9 @@
                   {
                     "capability": "team.message",
                     "scope": "*"
+                  },
+                  {
+                    "capability": "swarm.terminate"
                   }
                 ]
               },
@@ -916,21 +996,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "carol",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 4
               },
@@ -940,7 +1020,7 @@
               "auto_approve": true,
               "max_generated_members": 6,
               "max_depth": 2,
-              "allowed_providers": [
+              "allowed_pools": [
                 "codex"
               ]
             }
@@ -950,6 +1030,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -966,6 +1047,7 @@
             {
               "action": "create",
               "member_id": "alice",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-alice"
@@ -973,6 +1055,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -986,8 +1069,11 @@
           "expected_revision": 1,
           "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
+            "contact_members": [
+              "lead"
+            ],
             "roles": [
               {
                 "role_id": "orchestrator",
@@ -998,6 +1084,9 @@
                   {
                     "capability": "team.message",
                     "scope": "*"
+                  },
+                  {
+                    "capability": "swarm.terminate"
                   }
                 ]
               },
@@ -1015,21 +1104,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "carol",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 4
               },
@@ -1039,7 +1128,7 @@
               "auto_approve": true,
               "max_generated_members": 6,
               "max_depth": 2,
-              "allowed_providers": [
+              "allowed_pools": [
                 "codex"
               ]
             }
@@ -1049,6 +1138,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1065,6 +1155,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -1078,8 +1169,11 @@
           "expected_revision": 1,
           "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
+            "contact_members": [
+              "lead"
+            ],
             "roles": [
               {
                 "role_id": "orchestrator",
@@ -1090,6 +1184,9 @@
                   {
                     "capability": "team.message",
                     "scope": "*"
+                  },
+                  {
+                    "capability": "swarm.terminate"
                   }
                 ]
               },
@@ -1107,21 +1204,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "carol",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 4
               },
@@ -1131,7 +1228,7 @@
               "auto_approve": true,
               "max_generated_members": 6,
               "max_depth": 2,
-              "allowed_providers": [
+              "allowed_pools": [
                 "codex"
               ]
             }
@@ -1141,6 +1238,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1148,6 +1246,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1155,6 +1254,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -1168,8 +1268,11 @@
           "expected_revision": 1,
           "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
+            "contact_members": [
+              "lead"
+            ],
             "roles": [
               {
                 "role_id": "orchestrator",
@@ -1180,6 +1283,9 @@
                   {
                     "capability": "team.message",
                     "scope": "*"
+                  },
+                  {
+                    "capability": "swarm.terminate"
                   }
                 ]
               },
@@ -1197,21 +1303,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "carol",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 4
               },
@@ -1221,7 +1327,7 @@
               "auto_approve": true,
               "max_generated_members": 6,
               "max_depth": 2,
-              "allowed_providers": [
+              "allowed_pools": [
                 "codex"
               ]
             }
@@ -1231,6 +1337,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1247,6 +1354,7 @@
             {
               "action": "reset",
               "member_id": "alice",
+              "binding_kind": "paseo",
               "expected_session": {
                 "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
                 "epoch": 1
@@ -1258,6 +1366,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -1271,8 +1380,11 @@
           "expected_revision": 1,
           "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "policy": {
-            "format": 1,
+            "format": 2,
             "orchestrator_member_id": "lead",
+            "contact_members": [
+              "lead"
+            ],
             "roles": [
               {
                 "role_id": "orchestrator",
@@ -1283,6 +1395,9 @@
                   {
                     "capability": "team.message",
                     "scope": "*"
+                  },
+                  {
+                    "capability": "swarm.terminate"
                   }
                 ]
               },
@@ -1300,21 +1415,21 @@
               {
                 "member_id": "lead",
                 "role_id": "orchestrator",
-                "provider": "claude"
+                "pool": "claude"
               },
               {
                 "member_id": "alice",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               },
               {
                 "member_id": "carol",
                 "role_id": "worker",
-                "provider": "codex"
+                "pool": "codex"
               }
             ],
             "concurrency": {
-              "per_provider": {
+              "pools": {
                 "claude": 1,
                 "codex": 4
               },
@@ -1324,7 +1439,7 @@
               "auto_approve": true,
               "max_generated_members": 6,
               "max_depth": 2,
-              "allowed_providers": [
+              "allowed_pools": [
                 "codex"
               ]
             }
@@ -1334,6 +1449,7 @@
             {
               "action": "create",
               "member_id": "carol",
+              "binding_kind": "paseo",
               "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
               "replay_key": "rk-c-carol"
@@ -1350,6 +1466,7 @@
             {
               "action": "reset",
               "member_id": "alice",
+              "binding_kind": "paseo",
               "expected_session": {
                 "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
                 "epoch": 1
@@ -1361,6 +1478,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -1373,7 +1491,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 1,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-attach"
         }
       },
@@ -1484,7 +1604,7 @@
           "member_id": "carol",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-carol"
+            "handle": "agent-carol"
           },
           "operation_id": "op-bind-carol",
           "use_results": {

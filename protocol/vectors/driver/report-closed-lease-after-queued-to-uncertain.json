@@ -103,8 +103,8 @@
         },
         "steps": [
           {
-            "name": "restart_grace_lapse_to_queued",
-            "op": "kernel_restart_and_grace_elapsed"
+            "name": "ttl_lapse_to_queued",
+            "op": "lease_ttl_elapsed"
           },
           {
             "name": "auth_loss_to_uncertain",
@@ -127,7 +127,7 @@
         "expected": {
           "step_expectations": [
             {
-              "name": "restart_grace_lapse_to_queued",
+              "name": "ttl_lapse_to_queued",
               "state": "queued",
               "outcome_unknown": true,
               "lease_epoch": 1,

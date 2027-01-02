@@ -12,6 +12,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "operator_foreign": {
@@ -19,6 +22,9 @@
           "id": "op_1123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         }
       },
@@ -36,7 +42,7 @@
       {
         "name": "register_new",
         "caller": "operator_owner",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "opaque-project-A",
           "team_id": "core-swarm",
@@ -46,7 +52,7 @@
       {
         "name": "owner_reregister_same_key",
         "caller": "operator_owner",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "opaque-project-A",
           "team_id": "core-swarm",
@@ -56,7 +62,7 @@
       {
         "name": "foreign_operator_same_key",
         "caller": "operator_foreign",
-        "method": "swarm.register",
+        "method": "paseo.swarm.register",
         "params": {
           "locator": "opaque-project-A",
           "team_id": "core-swarm",

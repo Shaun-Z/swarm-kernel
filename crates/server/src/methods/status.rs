@@ -1,28 +1,35 @@
-//! `capability.check` and `swarm.status` (SPEC §14.11): the 0.3 reads of a
+//! `capability.check` and `swarm.status` (SPEC §14.11): the reads of a
 //! `kernel` Swarm's authorization and state.
 
 use std::collections::{BTreeMap, BTreeSet};
+use swarm_kernel_core::binding::SessionOwner;
 
 use sha2::{Digest, Sha256};
-use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
+use swarm_kernel_core::authority::{AuthorityRecord, SwarmOrigin};
+use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize_with_ceiling};
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{MemberId, ProviderId, SwarmId};
+use swarm_kernel_core::ids::{DriverId, MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{IntentState, LineageState};
-use swarm_kernel_core::policy::MemberOrigin as PolicyOrigin;
-use swarm_kernel_core::traits::DeliveryRecord;
+use swarm_kernel_core::policy::{Grant, MemberOrigin as PolicyOrigin};
+use swarm_kernel_core::traits::{DeliveryRecord, StoreError};
 use swarm_kernel_proto::authority::{
     AuthorityRecordWire, CapabilityCheckParams, CapabilityCheckResult, CheckedCapability,
-    IntentCounts, MemberOrigin, MemberStatus, MemberStatusState, ProviderStatus, SwarmStatusParams,
-    SwarmStatusResult,
+    DriverRow, IntentCounts, MemberOrigin, MemberStatus, MemberStatusState, OwnerWire, PoolStatus,
+    SwarmOriginWire, SwarmStatusParams, SwarmStatusResult,
 };
 use swarm_kernel_proto::availability::MemberAvailability;
-use swarm_kernel_proto::text::{Positive, Str, Uint53};
-use swarm_kernel_proto::wire::SessionRef;
+use swarm_kernel_proto::credential::SessionCapabilityCheckParams;
+use swarm_kernel_proto::text::{Positive, ScopeEntry, Str, Uint53};
+use swarm_kernel_proto::wire::{DriverBinding, SessionRef};
 
 use super::Outcome;
+use super::intents::session_kind;
+use super::sending::Sending;
 use crate::caller::Caller;
 use crate::cursor;
+use crate::members::Members;
+use crate::rate::CheckKey;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 fn uint(v: u64) -> Result<Uint53, KernelError> {
@@ -34,11 +41,22 @@ fn bump<K: Ord>(map: &mut BTreeMap<K, u64>, key: K) {
     *n = n.saturating_add(1);
 }
 
+/// How the Swarm came to exist, for the wire (SPEC §15.5).
+pub(super) fn origin_wire(record: &AuthorityRecord) -> SwarmOriginWire {
+    match record.origin {
+        SwarmOrigin::Created(_) => SwarmOriginWire::Created,
+        SwarmOrigin::Registered => SwarmOriginWire::Registered,
+    }
+}
+
+/// The audit name of [`DenyReason::NotLive`].
+const NOT_LIVE: &str = "not_live";
+
 /// The audit name of an internal deny reason (never on the wire, SPEC §6).
 fn deny_name(reason: &DenyReason) -> &'static str {
     match reason {
         DenyReason::UnknownPrincipal => "unknown_principal",
-        DenyReason::NotLive(_) => "not_live",
+        DenyReason::NotLive(_) => NOT_LIVE,
         DenyReason::InvalidChain => "invalid_chain",
         DenyReason::NotGranted => "not_granted",
         DenyReason::SelfTarget => "self_target",
@@ -72,9 +90,26 @@ impl Counts {
             DeliveryState::Queued => self.queued = self.queued.saturating_add(1),
             DeliveryState::Dispatching => self.dispatching = self.dispatching.saturating_add(1),
             DeliveryState::Uncertain => self.uncertain = self.uncertain.saturating_add(1),
-            _ => {}
+            // Each state has its arm: a new one that is not over is counted too, as
+            // `uncertain` if nothing fits better (SPEC §15.15).
+            DeliveryState::HandedOff
+            | DeliveryState::Failed
+            | DeliveryState::Expired
+            | DeliveryState::Consumed => {}
         }
     }
+}
+
+/// One `capability.check` question, whoever asked it.
+struct Asked<'a> {
+    member: &'a MemberId,
+    actor: &'a SessionRef,
+    /// The caller and the actor session, for the audit row.
+    who: String,
+    capability: &'a CheckedCapability,
+    scope: Option<&'a ScopeEntry>,
+    purpose: &'a str,
+    ceiling: Option<&'a [Grant]>,
 }
 
 impl<S: Store> Service<S> {
@@ -93,82 +128,154 @@ impl<S: Store> Service<S> {
         self.in_scope(caller, &swarm)?;
         let record = self.kernel_record(&swarm)?;
         self.check_attached(caller, &record)?;
-        // Rule (a): the guide-proposal capability takes no scope.
-        if p.capability == CheckedCapability::SwarmPropose && p.scope.is_some() {
-            return Err(invalid("swarm.propose takes no scope"));
-        }
-        let mono = self.mono();
-        if let Err(wait) = self.check_budget.take(
-            self.config.capability_check,
-            (caller.principal, swarm),
-            mono,
-        ) {
-            return Err(KernelError::Busy {
-                retry_after_ms: wait.max(1),
-            });
-        }
+        self.take_check(CheckKey::Driver(caller.principal, swarm))?;
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
         let member = self.attest_live(caller, &swarm, &p.actor, &members)?;
+        let actor = format!(
+            "{} actor {}/{}",
+            Self::who(caller),
+            p.actor.session_id.0,
+            p.actor.epoch.get()
+        );
+        self.answer_check(
+            caller,
+            &record,
+            &members,
+            Asked {
+                member: &member,
+                actor: &p.actor,
+                who: actor,
+                capability: &p.capability.0,
+                scope: p.scope.as_ref(),
+                purpose: p.purpose.0.as_str(),
+                ceiling: None,
+            },
+        )
+    }
+
+    /// `capability.check` from a session principal (SPEC §15.3): the actor is the
+    /// credential's session, no attachment is needed, and the ceiling applies. The
+    /// budget is the member's, whichever credential asks.
+    pub(crate) fn session_capability_check(
+        &mut self,
+        caller: &Caller,
+        p: SessionCapabilityCheckParams,
+    ) -> Outcome {
+        let own = self.own_credential(caller)?;
+        let record = self.kernel_record(&own.swarm)?;
+        self.take_check(CheckKey::Member(own.swarm, own.member.clone()))?;
+        let members = self.members(&own.swarm)?.ok_or_else(not_found)?;
+        let who = format!(
+            "{} actor {}/{}",
+            Self::who(caller),
+            own.session.session_id.0,
+            own.session.epoch.get()
+        );
+        self.answer_check(
+            caller,
+            &record,
+            &members,
+            Asked {
+                member: &own.member,
+                actor: &own.session,
+                who,
+                capability: &p.capability.0,
+                scope: p.scope.as_ref(),
+                purpose: p.purpose.0.as_str(),
+                ceiling: own.ceiling.as_deref(),
+            },
+        )
+    }
+
+    /// One token of `key`'s budget, or `busy`.
+    fn take_check(&mut self, key: CheckKey) -> Result<(), KernelError> {
+        let mono = self.mono();
+        self.check_budget
+            .take(self.config.capability_check, key, mono)
+            .map_err(|wait| KernelError::Busy {
+                retry_after_ms: wait.max(1),
+            })
+    }
+
+    /// The evaluation, its audit row and the answer of one question.
+    fn answer_check(
+        &mut self,
+        caller: &Caller,
+        record: &AuthorityRecord,
+        members: &Members,
+        q: Asked<'_>,
+    ) -> Outcome {
+        let swarm = record.swarm;
         let live = self.live(&swarm)?;
-        // Rules (a)–(c): the guide rules keep the plugin's Orchestrator/explicit-
-        // grant semantics (`canProposeModelGuide`, `canReadModelGuide`); every other
-        // question uses the generic grant rule.
+        // Every question, extension capabilities included, uses the generic presence rule
+        // (SPEC §15.6), with one exception:
         // `team.message` with a recipient scope is `message.send`'s own decision
         // (Lead ruling #1720): the same function, rule-4 topology exception
         // included. A scope that is not a member ID names no recipient.
-        let decision = match (p.capability, &p.scope) {
+        let decision = match (q.capability, q.scope) {
             (CheckedCapability::TeamMessage, Some(scope)) => {
                 match MemberId::parse(scope.as_str()) {
-                    Ok(to) => super::messages::send_decision(&members, &live, &member, &to),
+                    Ok(to) => Sending::new(members, &live, q.member, q.ceiling).decide(&to),
                     Err(_) => Decision::Deny(DenyReason::UnknownTarget),
                 }
             }
-            (CheckedCapability::SwarmPropose, _) => {
-                authorize(&members.effective(), &live, &member, Action::GuidePropose)
-            }
-            (CheckedCapability::PaseoRead, None) => {
-                authorize(&members.effective(), &live, &member, Action::GuideRead)
-            }
-            (capability, scope) => authorize(
+            (capability, scope) => authorize_with_ceiling(
                 &members.effective(),
                 &live,
-                &member,
+                q.member,
                 Action::Capability {
                     kind: capability.as_str(),
-                    scope: scope.as_ref().map(|s| s.as_str()),
+                    scope: scope.map(ScopeEntry::as_str),
                 },
+                q.ceiling,
             ),
         };
         let now = self.now();
         let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
-        let as_of = self.as_of(&record, policy_revision, now)?;
-        let scope = p
+        let as_of = self.as_of(caller, record, policy_revision, now)?;
+        let scope = q
             .scope
-            .as_ref()
             .map_or_else(|| "-".to_owned(), |s| hex(&Sha256::digest(s.as_str())));
-        let (allowed, reason) = match &decision {
-            Decision::Allow => (true, "-"),
-            Decision::Deny(r) => (false, deny_name(r)),
-        };
         // Identifiers and the scope's SHA-256 only, never the scope itself.
-        let detail = format!(
-            "{} actor {}/{} member {} capability {} purpose {} scope_sha256 {} allowed {} reason {}",
-            Self::who(caller),
-            p.actor.session_id.0,
-            p.actor.epoch.get(),
-            member,
-            p.capability.as_str(),
-            p.purpose.as_str(),
-            scope,
-            allowed,
-            reason
-        );
+        let row = |allowed: bool, reason: &str| {
+            let detail = format!(
+                "{} member {} capability {} purpose {} scope_sha256 {} allowed {} reason {}",
+                q.who,
+                q.member,
+                q.capability.as_str(),
+                q.purpose,
+                scope,
+                allowed,
+                reason
+            );
+            audit("capability.checked", detail)
+        };
         let at = self.wall_now();
-        self.store
-            .authority_audit(&swarm, audit("capability.checked", detail), at)?;
+        let allowed = match &decision {
+            Decision::Allow => {
+                self.rely_on(&live, q.member);
+                match self.store.authority_audit(&swarm, row(true, "-"), at) {
+                    Ok(()) => true,
+                    // A session of the chain ended since the evaluation, for good: the
+                    // answer and its row say so (SPEC §14.11).
+                    Err(StoreError::NotLive) => {
+                        self.store.rely_on_sessions(Vec::new());
+                        self.store
+                            .authority_audit(&swarm, row(false, NOT_LIVE), at)?;
+                        false
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Decision::Deny(r) => {
+                self.store
+                    .authority_audit(&swarm, row(false, deny_name(r)), at)?;
+                false
+            }
+        };
         let result = to_object(&CapabilityCheckResult {
             allowed,
-            actor_epoch: p.actor.epoch,
+            actor_epoch: q.actor.epoch,
             as_of,
         })?;
         Ok((result, Vec::new()))
@@ -184,7 +291,7 @@ impl<S: Store> Service<S> {
     /// lease view (the `queued`/`dispatching` deliveries, ≤ `per_swarm`, and the
     /// current sessions it consults); the `uncertain` deliveries (≤ `per_swarm`);
     /// the open intents (≤ `MAX_OPEN_INTENTS`); one point read per distinct
-    /// recipient whose provider is not in the effective membership; one current-
+    /// recipient whose pool is not in the effective membership; one current-
     /// session point read per member on the page (≤ 512).
     pub(crate) fn swarm_status(&mut self, caller: &Caller, p: SwarmStatusParams) -> Outcome {
         let swarm = p.swarm_id.0;
@@ -214,64 +321,64 @@ impl<S: Store> Service<S> {
         let members = view.members;
         let uncertain = self
             .store
-            .deliveries_in(&swarm, &[DeliveryState::Uncertain])?;
+            .deliveries_open(&swarm, &[DeliveryState::Uncertain])?;
         let open: Vec<&DeliveryRecord> = view.pending.iter().chain(uncertain.iter()).collect();
 
-        // Per member and per provider counts over the non-terminal deliveries.
+        // Per member and per pool counts over the non-terminal deliveries.
         let mut inbound: BTreeMap<MemberId, u64> = BTreeMap::new();
         let mut held: BTreeMap<MemberId, u64> = BTreeMap::new();
         let mut outbound: BTreeMap<MemberId, u64> = BTreeMap::new();
-        let mut by_provider: BTreeMap<ProviderId, Counts> = BTreeMap::new();
-        let mut retired: BTreeMap<MemberId, Option<ProviderId>> = BTreeMap::new();
+        let mut by_pool: BTreeMap<PoolId, Counts> = BTreeMap::new();
+        let mut retired: BTreeMap<MemberId, Option<PoolId>> = BTreeMap::new();
         for d in &open {
             bump(&mut inbound, d.recipient.clone());
             if d.status.state == DeliveryState::Queued {
                 bump(&mut held, d.recipient.clone());
             }
             bump(&mut outbound, d.sender.clone());
-            let provider = match members.provider(&d.recipient) {
-                Some(p) => Some(p),
+            let pool = match members.pool_of(&d.recipient) {
+                Some(p) => p,
                 None => match retired.get(&d.recipient) {
                     Some(p) => p.clone(),
                     None => {
                         let p = self
                             .latest_lineage(&swarm, &d.recipient)?
-                            .map(|m| m.provider);
+                            .and_then(|m| m.pool);
                         retired.insert(d.recipient.clone(), p.clone());
                         p
                     }
                 },
             };
-            if let Some(provider) = provider {
-                by_provider.entry(provider).or_default().add(d.status.state);
+            if let Some(pool) = pool {
+                by_pool.entry(pool).or_default().add(d.status.state);
             }
         }
-        let caps = &members.policy.concurrency().per_provider;
-        let names: BTreeSet<ProviderId> = caps
+        let caps = &members.policy.concurrency().pools;
+        let names: BTreeSet<PoolId> = caps
             .keys()
             .cloned()
-            .chain(by_provider.keys().cloned())
+            .chain(by_pool.keys().cloned())
             .chain(view.occupied.keys().cloned())
             .collect();
-        if names.len() > SwarmStatusParams::MAX_PROVIDERS {
-            // Never truncated silently; unreachable while providers stay a handful.
+        if names.len() > SwarmStatusParams::MAX_POOLS {
+            // Never truncated silently; unreachable while pools stay a handful.
             self.notes.push(format!(
-                "swarm.status {swarm}: {} providers exceed the {} rows of the schema",
+                "swarm.status {swarm}: {} pools exceed the {} rows of the schema",
                 names.len(),
-                SwarmStatusParams::MAX_PROVIDERS
+                SwarmStatusParams::MAX_POOLS
             ));
             return Err(KernelError::Internal);
         }
-        let mut providers = Vec::with_capacity(names.len());
+        let mut pools = Vec::with_capacity(names.len());
         for name in names {
-            let counts = by_provider.remove(&name).unwrap_or_default();
-            providers.push(ProviderStatus {
+            let counts = by_pool.remove(&name).unwrap_or_default();
+            pools.push(PoolStatus {
                 cap: caps.get(&name).copied(),
                 occupied: uint(view.occupied.get(&name).copied().unwrap_or(0))?,
                 dispatching: uint(counts.dispatching)?,
                 queued: uint(counts.queued)?,
                 uncertain: uint(counts.uncertain)?,
-                provider: Str(name),
+                pool: Str(name),
             });
         }
 
@@ -281,33 +388,35 @@ impl<S: Store> Service<S> {
             uncertain: uint(0)?,
         };
         let mut by_state: BTreeMap<&'static str, u64> = BTreeMap::new();
-        for i in self.store.open_intents(&swarm)? {
+        let intents_open = self.store.open_intents(&swarm)?;
+        for i in intents_open.iter().filter(|i| caller.sees(i)) {
             match i.state {
                 IntentState::Pending => bump(&mut by_state, "pending"),
                 IntentState::Dispatching => bump(&mut by_state, "dispatching"),
                 IntentState::Uncertain => bump(&mut by_state, "uncertain"),
-                _ => {}
+                // As for the deliveries above.
+                IntentState::Done | IntentState::Failed | IntentState::Cancelled => {}
             }
         }
         intents.pending = uint(by_state.get("pending").copied().unwrap_or(0))?;
         intents.dispatching = uint(by_state.get("dispatching").copied().unwrap_or(0))?;
         intents.uncertain = uint(by_state.get("uncertain").copied().unwrap_or(0))?;
 
-        let attached = self
-            .attachments
-            .by_swarm
-            .get(&swarm)
-            .is_some_and(|a| a.epoch == record.driver_epoch);
+        let drivers = self.driver_rows(&record)?;
         let mut result = SwarmStatusResult {
-            record: AuthorityRecordWire::from_core(&record)
-                .map_err(|_| KernelError::CorruptStore)?,
+            origin: origin_wire(&record),
+            record: caller.shown(self.decoded(
+                &swarm,
+                "authority",
+                AuthorityRecordWire::from_core(&record),
+            )?),
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
-            providers,
+            pools,
             members: Vec::new(),
             intents,
-            attached,
-            as_of: self.as_of(&record, policy_revision, now)?,
+            drivers,
+            as_of: self.as_of(caller, &record, policy_revision, now)?,
             members_next_cursor: None,
         };
 
@@ -348,7 +457,7 @@ impl<S: Store> Service<S> {
                 more = true;
                 break;
             }
-            let mut row = self.member_status(&swarm, &members, id, &inbound, &outbound)?;
+            let mut row = self.member_status(&record, &members, id, (&inbound, &outbound))?;
             row.availability = outages.remove(id);
             let size = serde_json::to_vec(&row)
                 .map_err(|_| KernelError::Internal)?
@@ -361,8 +470,8 @@ impl<S: Store> Service<S> {
             used = used.saturating_add(size);
             result.members.push(row);
         }
-        // Unreachable at the smallest configurable frame (16,384 bytes holds the
-        // aggregates of 64 providers and one member); refuse rather than exceed it.
+        // Only with a small frame and close to every limit at once: 64 pools and 16 drivers
+        // with 8 kinds each. Refuse rather than exceed the frame or leave rows out.
         if used > self.config.max_frame {
             self.notes.push(format!(
                 "swarm.status {swarm}: {used} bytes exceed max_frame {}",
@@ -379,14 +488,40 @@ impl<S: Store> Service<S> {
         Ok((to_object(&result)?, Vec::new()))
     }
 
+    /// The `drivers` of a result about the Swarm of `record` (SPEC §14.11): each driver that has
+    /// attached to it, now or before.
+    pub(crate) fn driver_rows(
+        &self,
+        record: &AuthorityRecord,
+    ) -> Result<Vec<DriverRow>, KernelError> {
+        let attached: BTreeSet<DriverId> = self
+            .attachments
+            .current(&record.swarm, record.driver_epoch)
+            .map(|(driver, _)| *driver)
+            .collect();
+        self.store
+            .attachments(&record.swarm)?
+            .into_iter()
+            .map(|(driver, a)| {
+                Ok(DriverRow {
+                    driver_id: Str(driver),
+                    attached: attached.contains(&driver),
+                    attach_epoch: uint(a.attach_epoch)?,
+                    worker_generation: uint(a.worker_generation)?,
+                    binding_kinds: a.kinds.into_iter().map(Str).collect(),
+                })
+            })
+            .collect()
+    }
+
     fn member_status(
         &self,
-        swarm: &SwarmId,
+        record: &AuthorityRecord,
         members: &crate::members::Members,
         id: &MemberId,
-        inbound: &BTreeMap<MemberId, u64>,
-        outbound: &BTreeMap<MemberId, u64>,
+        (inbound, outbound): (&BTreeMap<MemberId, u64>, &BTreeMap<MemberId, u64>),
     ) -> Result<MemberStatus, KernelError> {
+        let swarm = &record.swarm;
         let (origin, state, generation) = match members.policy.member(id) {
             Some(m) => (
                 match m.origin {
@@ -401,10 +536,11 @@ impl<S: Store> Service<S> {
                 let state = match m.state {
                     LineageState::Admitted => MemberStatusState::Admitted,
                     LineageState::Active => MemberStatusState::Active,
-                    LineageState::Terminated => MemberStatusState::Terminated,
+                    // `latest` has only those that did not end.
+                    LineageState::Terminated => return Err(KernelError::Internal),
                 };
                 let generation =
-                    Positive::try_from(m.generation).map_err(|_| KernelError::CorruptStore)?;
+                    self.decoded(swarm, "lineage member", Positive::try_from(m.generation))?;
                 (MemberOrigin::Generated, state, Some(generation))
             }
         };
@@ -418,6 +554,23 @@ impl<S: Store> Service<S> {
                 .filter(|o| o.epoch == s.epoch)
                 .map(|o| o.state)
         });
+        let suspended = session.as_ref().is_some_and(|s| s.suspended.is_some());
+        let (owner, owner_attached) = match &session {
+            None => (None, None),
+            Some(s) => match s.owner {
+                SessionOwner::Operator(o) => (Some(OwnerWire::Operator(Str(o))), None),
+                SessionOwner::Driver(d) => {
+                    // A kind that the attachment does not declare counts as detached
+                    // (SPEC §15.4 "Kinds").
+                    let kind = self.decoded(swarm, "session", session_kind(s))?;
+                    let attached = self
+                        .attachments
+                        .get(swarm, &d)
+                        .is_some_and(|a| a.epoch == record.driver_epoch && a.kinds.contains(&kind));
+                    (Some(OwnerWire::Driver(Str(d))), Some(attached))
+                }
+            },
+        };
         let session = session
             .map(|s| {
                 Ok::<_, KernelError>(SessionRef {
@@ -432,10 +585,50 @@ impl<S: Store> Service<S> {
             state,
             generation,
             session,
+            owner,
+            owner_attached,
+            pull_only: matches!(owner, Some(OwnerWire::Operator(_))),
+            suspended,
             occupancy,
             queued_in: uint(inbound.get(id).copied().unwrap_or(0))?,
             queued_out: uint(outbound.get(id).copied().unwrap_or(0))?,
             availability: None,
         })
+    }
+}
+
+impl<S: Store> Service<S> {
+    /// A state check for tests (Lead #168): no two current sessions of `swarm` that
+    /// their members own share `(owner, kind, handle)` (SPEC §15.4 `binding_in_use`).
+    /// The store has no unique index for this: "current" is not a column, and a
+    /// same-object reset repeats a handle in history rows. Returns the first pair
+    /// found. Unknown or native Swarms pass.
+    #[doc(hidden)]
+    pub fn duplicate_current_binding(
+        &mut self,
+        swarm: &SwarmId,
+    ) -> Result<Option<(MemberId, MemberId)>, KernelError> {
+        let Some(members) = self.members(swarm)? else {
+            return Ok(None);
+        };
+        let ids: BTreeSet<&MemberId> = members
+            .policy
+            .members()
+            .map(|m| &m.id)
+            .chain(members.latest.keys())
+            .collect();
+        let mut seen: Vec<(SessionOwner, DriverBinding, MemberId)> = Vec::new();
+        for (id, s) in self.current_sessions_of(swarm, ids)? {
+            if !members.owns(&s) {
+                continue;
+            }
+            let b: DriverBinding =
+                self.decoded(swarm, "session", serde_json::from_slice(&s.binding))?;
+            if let Some((_, _, other)) = seen.iter().find(|(d, x, _)| *d == s.owner && *x == b) {
+                return Ok(Some((other.clone(), id)));
+            }
+            seen.push((s.owner, b, id));
+        }
+        Ok(None)
     }
 }

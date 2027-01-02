@@ -1,0 +1,236 @@
+{
+  "id": "policy-v04-split-scope",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 R3 scope-union clarification \u2014 a delegated scope may be drawn from the union of same-name grants at a link: two team.message grants [bob] and [carol] delegate requested scope [bob,carol] and singles, while a scope containing a name outside the union or an unscoped request is refused; an unscoped grant plus a scoped one allows any requested scope; extension capabilities behave the same (paseo:read [list_models] + [list_providers] delegates combined, outside refused, unscoped request refused). Case adapter: link_grants, requested_grants, expected_delegable. [ATK-050, ATK-004]",
+  "input": {
+    "fixture": {
+      "policy": null,
+      "policy_revision": 0,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "cases": [
+      {
+        "name": "split_team_message_union_allows_combined",
+        "link_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          },
+          {
+            "capability": "team.message",
+            "scope": [
+              "carol"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "split_team_message_union_allows_single",
+        "link_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          },
+          {
+            "capability": "team.message",
+            "scope": [
+              "carol"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "split_team_message_outside_union_refused",
+        "link_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          },
+          {
+            "capability": "team.message",
+            "scope": [
+              "carol"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "dave"
+            ]
+          }
+        ],
+        "expected_delegable": false
+      },
+      {
+        "name": "split_team_message_unscoped_request_refused",
+        "link_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          },
+          {
+            "capability": "team.message",
+            "scope": [
+              "carol"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "team.message"
+          }
+        ],
+        "expected_delegable": false
+      },
+      {
+        "name": "unscoped_plus_scoped_allows_other",
+        "link_grants": [
+          {
+            "capability": "team.message"
+          },
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "carol"
+            ]
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "split_extension_union_allows_combined",
+        "link_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models"
+            ]
+          },
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_providers"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models",
+              "list_providers"
+            ]
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "split_extension_outside_union_refused",
+        "link_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models"
+            ]
+          },
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_providers"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "other"
+            ]
+          }
+        ],
+        "expected_delegable": false
+      },
+      {
+        "name": "split_extension_unscoped_request_refused",
+        "link_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models"
+            ]
+          },
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_providers"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "paseo:read"
+          }
+        ],
+        "expected_delegable": false
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

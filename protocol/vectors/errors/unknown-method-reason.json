@@ -1,0 +1,252 @@
+{
+  "id": "errors-unknown-method-reason",
+  "spec_section": "4, 5, 6, 14.13",
+  "applies_to": "kernel",
+  "description": "A method that the kernel does not know gets protocol_error with the reason unknown_method, before login and after it, and the connection closes. So a newer client can tell an older kernel from a fault. The answer does not repeat the name. No other protocol_error has data.",
+  "input": {
+    "phase": "authenticated",
+    "cases": [
+      {
+        "name": "unknown",
+        "request": {
+          "id": 1,
+          "method": "swarm.fly",
+          "params": {}
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 1,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data": {
+            "reason": "unknown_method"
+          }
+        }
+      },
+      {
+        "name": "unknown-before-login",
+        "before_login": true,
+        "request": {
+          "id": 1,
+          "method": "swarm.fly",
+          "params": {}
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 1,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data": {
+            "reason": "unknown_method"
+          }
+        }
+      },
+      {
+        "name": "of-an-unknown-extension",
+        "request": {
+          "id": 2,
+          "method": "other.thing.do",
+          "params": {}
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 2,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data": {
+            "reason": "unknown_method"
+          }
+        }
+      },
+      {
+        "name": "no-form-of-a-method",
+        "request": {
+          "id": 3,
+          "method": "S3cret S3cret",
+          "params": {}
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 3,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data": {
+            "reason": "unknown_method"
+          }
+        }
+      },
+      {
+        "name": "empty",
+        "request": {
+          "id": 4,
+          "method": "",
+          "params": {}
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 4,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data": {
+            "reason": "unknown_method"
+          }
+        }
+      },
+      {
+        "name": "another-case",
+        "request": {
+          "id": 5,
+          "method": "Swarm.List",
+          "params": {}
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 5,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data": {
+            "reason": "unknown_method"
+          }
+        }
+      },
+      {
+        "name": "no-string",
+        "request": {
+          "id": 6,
+          "method": 7,
+          "params": {}
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 6,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data_absent": true
+        }
+      },
+      {
+        "name": "no-method",
+        "request": {
+          "id": 7,
+          "params": {}
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 7,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data_absent": true
+        }
+      },
+      {
+        "name": "no-object",
+        "request": {
+          "id": 8,
+          "method": "swarm.list",
+          "params": []
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 8,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data_absent": true
+        }
+      },
+      {
+        "name": "another-member",
+        "request": {
+          "id": 9,
+          "method": "swarm.list",
+          "params": {},
+          "jsonrpc": "2.0"
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 9,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data_absent": true
+        }
+      },
+      {
+        "name": "unknown-with-a-list",
+        "request": {
+          "id": 10,
+          "method": "swarm.fly",
+          "params": []
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 10,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data_absent": true
+        }
+      },
+      {
+        "name": "unknown-without-params",
+        "request": {
+          "id": 11,
+          "method": "swarm.fly"
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 11,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data_absent": true
+        }
+      },
+      {
+        "name": "unknown-with-another-member",
+        "request": {
+          "id": 12,
+          "method": "swarm.fly",
+          "params": {},
+          "jsonrpc": "2.0"
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 12,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data_absent": true
+        }
+      },
+      {
+        "name": "no-string-before-login",
+        "before_login": true,
+        "request": {
+          "id": 13,
+          "method": [
+            "swarm.fly"
+          ],
+          "params": {}
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 13,
+          "error_code": "protocol_error",
+          "close_connection": true,
+          "error_data_absent": true
+        }
+      },
+      {
+        "name": "no-id",
+        "request": {
+          "method": "swarm.fly",
+          "params": {}
+        },
+        "expected": {
+          "response_written": false,
+          "close_connection": true,
+          "client_local_error_code": "protocol_error"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

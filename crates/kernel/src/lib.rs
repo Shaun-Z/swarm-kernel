@@ -3,14 +3,23 @@
 //! the crate's own tests use it.
 
 pub mod adopt;
+pub mod agent;
+pub mod approvals_list;
 pub mod cli;
 pub mod config;
 pub mod downgrade;
+pub mod gated_operator;
 pub mod home;
+pub mod leaked;
 pub mod log;
+pub mod online_operator;
 pub mod operator;
+mod operator_change;
+pub mod operator_read;
 pub mod os;
 pub mod passphrase;
 pub mod prepare;
 pub mod reading;
+pub mod sessions;
+pub mod summary;
 pub mod terminal;

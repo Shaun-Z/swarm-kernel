@@ -5,30 +5,47 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authz::{Action, authorize};
 use swarm_kernel_core::availability::AvailabilityRecord;
+use swarm_kernel_core::binding::{
+    DeliveryDomain, LeaseSession, may_give_delivery_evidence, may_requeue,
+};
 use swarm_kernel_core::deadline::passed;
 use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, ReportContext, ReportGate,
     gate_report, transition,
 };
-use swarm_kernel_core::error::{ErrorCode, KernelError};
-use swarm_kernel_core::fifo::{FifoEntry, eligible};
-use swarm_kernel_core::ids::{LeaseEpoch, MemberId, ProviderId, SessionId, SwarmId};
-use swarm_kernel_core::traits::{DeliveryRecord, MonoMs, SessionRecord, TransitionWrite};
+use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
+use swarm_kernel_core::ids::{
+    BindingKind, Epoch, IntentId, LeaseEpoch, MemberId, PoolId, SessionId, SwarmId,
+};
+use swarm_kernel_core::lineage::Effective;
+use swarm_kernel_core::traits::{
+    DeliveryRecord, MonoMs, ReliedSession, SessionRecord, TransitionWrite,
+};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
 use swarm_kernel_proto::wire::{
     DeliveryResolveParams, DriverBinding, DriverLeaseParams, DriverLeaseResult,
     DriverOccupancyParams, DriverReconcileParams, DriverReconcileResult, DriverReportParams, Empty,
     Lease, LeaseRecipient, Outcome as ReportOutcome, ResolveAction, ResolvedDelivery,
-    SessionOccupancy, SessionRef, StateResult, StateWire,
+    SessionOccupancy, SessionRef,
 };
 
 use super::Outcome;
+use super::domain::session_domain;
+use super::intents::session_kind;
+use super::lifecycle::{check, refused};
+use super::page::{ENVELOPE, encoded_len};
+use crate::approval::Facts;
 use crate::caller::Caller;
-use crate::content::record;
+use crate::content::{record, told};
 use crate::members::Members;
 use crate::methods::authority::{DriverAccess, DriverRefusal};
+use crate::pass::Timer;
 use crate::service::{Live, Occupancy, Service, Store, audit, invalid, not_found, to_object};
+
+mod selection;
+#[cfg(feature = "test-fixtures")]
+pub use selection::SelectionTest;
 
 fn traits(caller: &Caller) -> DriverTraits {
     DriverTraits {
@@ -57,20 +74,19 @@ fn session_ref(s: &SessionRecord) -> Result<SessionRef, KernelError> {
 /// cursor (at most 256 bytes).
 pub(crate) const RESPONSE_OVERHEAD: usize = 512;
 
-/// One swarm's lease state during a `driver.lease` call, updated after each selection.
 /// The lease view's counts for `swarm.status`.
 pub(crate) struct StatusView {
     pub members: Members,
     /// `queued` and `dispatching` deliveries.
     pub pending: Vec<DeliveryRecord>,
-    /// Occupied current sessions per provider, as `driver.lease` counts them.
-    pub occupied: BTreeMap<ProviderId, u64>,
+    /// Occupied current sessions per pool, as `driver.lease` counts them.
+    pub occupied: BTreeMap<PoolId, u64>,
 }
 
 struct SwarmView {
     members: Members,
     /// Every current session, including a terminated lineage member's that still
-    /// occupies its provider until archived; only owned ones are lease targets.
+    /// occupies its pool until archived; only owned ones in force are lease targets.
     sessions: Vec<SessionRecord>,
     live: Live,
     /// `queued` and `dispatching` deliveries in local admission order.
@@ -80,93 +96,75 @@ struct SwarmView {
     in_run: BTreeSet<SessionId>,
     /// Lease service order per recipient: sender → position (higher is more recent).
     lanes: BTreeMap<MemberId, BTreeMap<MemberId, u64>>,
-    /// Indexes into `pending` skipped in this call: they can never fit, are outside a
-    /// drain's manifest, or reached their deadline.
+    /// Indexes into `pending` that no call leases now: they are outside a drain's manifest,
+    /// or reached their deadline.
     skipped: BTreeSet<usize>,
     /// The records of members that cannot work (SPEC §14.15).
     outages: BTreeMap<MemberId, AvailabilityRecord>,
+    /// The kinds the caller's attachment declared, on a `kernel` Swarm (SPEC §15.4);
+    /// `None` where no attachment applies.
+    declared: Option<Vec<BindingKind>>,
+    /// The binding kind of each of `sessions`.
+    kinds: BTreeMap<SessionId, BindingKind>,
 }
 
 impl SwarmView {
-    /// Eligible FIFO heads (indexes into `pending`) grouped by recipient.
-    fn heads(&self) -> BTreeMap<&MemberId, Vec<usize>> {
-        let entries: Vec<FifoEntry<usize>> = self
-            .pending
-            .iter()
-            .enumerate()
-            .map(|(i, d)| FifoEntry {
-                key: i,
-                sender: d.sender.clone(),
-                recipient: d.recipient.clone(),
-                seq: d.message_id.origin_seq,
-                state: d.status.state,
-            })
-            .collect();
-        let mut out: BTreeMap<&MemberId, Vec<usize>> = BTreeMap::new();
-        for i in eligible(&entries) {
-            if let Some(d) = self.pending.get(i) {
-                out.entry(&d.recipient).or_default().push(i);
-            }
-        }
-        out
-    }
-
-    fn session_of(&self, member: &MemberId) -> Option<&SessionRecord> {
-        self.sessions
-            .iter()
-            .find(|s| s.member == *member && self.members.owns(s))
-    }
-
-    fn provider_of(&self, s: &SessionRecord) -> Option<swarm_kernel_core::ids::ProviderId> {
-        self.members.provider(&s.member)
-    }
-
-    /// A recipient the driver last reported `running` or `awaiting_permission`
-    /// needs no extra slot (the harness queues the delivery into its run). Any other
-    /// recipient, including an `initializing` one or one occupied only by a
-    /// `dispatching` or `handed_off` hold, needs its provider's occupied count, which
-    /// counts itself when occupied, below the cap (SPEC §7.1, f5aedfd). A provider
-    /// absent from `per_provider` is uncapped.
-    fn has_slot(&self, session: &SessionRecord) -> bool {
-        if self.in_run.contains(&session.session_id) {
-            return true;
-        }
-        let provider = self.provider_of(session);
-        let Some(cap) = provider.as_ref().and_then(|p| {
-            self.members
-                .policy
-                .concurrency()
-                .per_provider
-                .get(p)
-                .copied()
-        }) else {
+    /// Whether the caller's attachment declares `session`'s binding kind (SPEC
+    /// §15.4): a session of an undeclared kind waits as if its owner were detached.
+    fn declares(&self, session: &SessionRecord) -> bool {
+        let Some(declared) = &self.declared else {
             return true;
         };
-        let used = self
-            .sessions
-            .iter()
-            .filter(|s| self.occupied.contains(&s.session_id) && self.provider_of(s) == provider)
-            .count();
-        u32::try_from(used).is_ok_and(|u| u < cap)
+        self.kinds
+            .get(&session.session_id)
+            .is_some_and(|kind| declared.contains(kind))
     }
 
-    /// The lease-time re-check at member level: the sender's grants allow the
-    /// recipient and a generated sender's ancestor chain is active; the sender itself
-    /// need not have a current session (SPEC §7.1, e2f9a6e).
-    fn allowed(&self, d: &DeliveryRecord) -> bool {
-        let mut chain = Live(self.live.0.clone());
-        chain.0.insert(d.sender.clone());
-        if !self.members.reachable(&d.recipient) {
-            return false;
-        }
-        authorize(
-            &self.members.effective(),
-            &chain,
-            &d.sender,
-            Action::MessageSend { to: &d.recipient },
-        )
-        .is_allowed()
+    fn pool_of(&self, s: &SessionRecord) -> Option<swarm_kernel_core::ids::PoolId> {
+        self.members.pool_of(&s.member).flatten()
     }
+}
+
+/// The check before a message is shown to its recipient, at member level: the sender's
+/// grants allow the recipient and a generated sender's ancestor chain is active; the
+/// sender itself need not have a current session (SPEC §7.1, e2f9a6e, §15.9).
+///
+/// What a chain that only a suspension breaks says is no answer yet: a human accepts the
+/// session or replaces it (SPEC §12.2 "A leaked token"). The same holds for a sender whose own
+/// session is only suspended. When another link is lost, that one decides.
+pub(super) fn sender_allowed(members: &Members, live: &Live, d: &DeliveryRecord) -> SenderCheck {
+    sender_allowed_by(members, &members.effective(), live, d)
+}
+
+/// [`sender_allowed`], for many messages: `effective` is that of `members`, made once.
+fn sender_allowed_by(
+    members: &Members,
+    effective: &Effective<'_>,
+    live: &Live,
+    d: &DeliveryRecord,
+) -> SenderCheck {
+    let chain = live.assuming(&d.sender);
+    let to = Action::MessageSend { to: &d.recipient };
+    if !members.reachable_in(effective, &d.recipient) {
+        return SenderCheck::Lost;
+    }
+    if !live.is_suspended(&d.sender) && authorize(effective, &chain, &d.sender, to).is_allowed() {
+        return SenderCheck::Allowed(chain.relied());
+    }
+    if authorize(effective, &chain.once_accepted(), &d.sender, to).is_allowed() {
+        return SenderCheck::Waits;
+    }
+    SenderCheck::Lost
+}
+
+/// The answer of [`sender_allowed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SenderCheck {
+    /// Allowed, resting on these sessions of the sender's ancestors.
+    Allowed(Vec<ReliedSession>),
+    /// The message is neither shown nor settled now.
+    Waits,
+    Lost,
 }
 
 /// Occupancy to record per session once the request's transaction has committed.
@@ -181,10 +179,51 @@ struct OccupancyPlan {
     idle: BTreeSet<(SwarmId, MemberId)>,
 }
 
+/// What a `driver.reconcile` stored, and its answer.
+struct Reconciled {
+    writes: Vec<TransitionWrite>,
+    /// The intents whose lease ends.
+    intents: Vec<IntentId>,
+    occupancy: OccupancyUpdates,
+    result: serde_json::Map<String, serde_json::Value>,
+}
+
 /// A delivery chosen for a lease, before the transaction.
+#[derive(Debug, PartialEq)]
 struct Grant {
     record: DeliveryRecord,
     session: SessionRecord,
+    /// The sessions of the sender's ancestors that allow it.
+    relied: Vec<ReliedSession>,
+}
+
+/// A chosen delivery as its lease commits it.
+struct Planned {
+    lease: Lease,
+    epoch: LeaseEpoch,
+    next: DeliveryStatus,
+    record: DeliveryRecord,
+    domain: DeliveryDomain,
+    relied: Vec<ReliedSession>,
+}
+
+/// What an entry of `driver.reconcile` or `driver.occupancy` names, or `None` when the entry is
+/// ignored: it is unknown or of another driver, this connection may not act in its Swarm (SPEC
+/// §14.2), or the records of its Swarm are damaged (§15.11). These are named one by one. Any
+/// other error, such as a read that failed, says nothing about the entry and ends the call:
+/// otherwise the driver would take evidence for stored that is not.
+pub(crate) fn unless_ignored<T>(found: Result<T, KernelError>) -> Result<Option<T>, KernelError> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(
+            KernelError::NotFound
+            | KernelError::CorruptStore(_)
+            | KernelError::Refused(
+                Reason::NotKernelAuthority | Reason::NotAttached | Reason::AttachmentRevoked,
+            ),
+        ) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 impl<S: Store> Service<S> {
@@ -211,9 +250,7 @@ impl<S: Store> Service<S> {
         if !(1..=usize::from(DriverLeaseParams::MAX)).contains(&max) {
             return Err(invalid("max must be 1-64"));
         }
-        let mut grants: Vec<Grant> = Vec::new();
-        let mut lost: Vec<TransitionWrite> = Vec::new();
-        self.select_leases(caller, max, &mut grants, &mut lost)?;
+        let (grants, lost) = self.select_leases(caller, max)?;
         let mono = self.mono();
         let ttl = self.config.lease_ttl_ms;
         // Build each lease as it will be after the commit, and keep the prefix whose
@@ -230,48 +267,129 @@ impl<S: Store> Service<S> {
                 break;
             }
             used = used.saturating_add(size);
-            leases.push((lease, epoch, next, g.record.clone()));
-        }
-        let mut writes = Vec::with_capacity(leases.len());
-        for (_, epoch, next, record) in &leases {
-            // Each lease records the capability and, for a `kernel` Swarm, the
-            // attachment epoch it was issued under (SPEC §14.2).
-            let access = self.driver_access(caller, &record.message_id.swarm, true);
-            let holder = Self::holder_for(caller, access).ok_or(KernelError::Internal)?;
-            writes.push(TransitionWrite {
-                delivery_id: record.delivery_id,
-                expected: record.status,
-                expected_lease: record.lease_epoch,
-                next: *next,
-                lease: Some((*epoch, holder)),
-                deadline: None,
-                at: self.wall_now(),
-                audit: audit(
-                    "delivery.leased",
-                    format!("{} epoch {}", Self::who(caller), epoch.get()),
+            // The lease records its deduplication domain (SPEC §15.9).
+            let domain = DeliveryDomain {
+                domain: Some(
+                    self.decoded(&g.session.swarm, "session", session_domain(&g.session))?
+                        .ok_or(KernelError::Internal)?,
                 ),
+                session: Some(LeaseSession {
+                    session_id: g.session.session_id,
+                    epoch: g.session.epoch.get(),
+                }),
+                stranded: false,
+            };
+            leases.push(Planned {
+                lease,
+                epoch,
+                next,
+                record: g.record.clone(),
+                domain,
+                relied: g.relied.clone(),
             });
         }
+        // A strand that no change of a session made: the call only finds it, so it commits on
+        // its own as the kernel's.
+        let (stranded, lost): (Vec<_>, Vec<_>) = lost
+            .into_iter()
+            .partition(|w| w.audit.kind == "delivery.stranded");
+        if !stranded.is_empty() {
+            self.as_kernel(|s| s.commit_transitions(&stranded, Vec::new(), None))?;
+        }
         // Lost authorization and new leases commit together, before the response.
-        let all: Vec<TransitionWrite> = lost.iter().chain(writes.iter()).cloned().collect();
-        if !all.is_empty() {
-            let probes = self.probes_of(leases.iter().map(|(.., record)| record))?;
-            self.commit_transitions(&all, probes, None)?;
+        let mut left_out: Vec<DeliveryRecord> = Vec::new();
+        let (writes, all) = loop {
+            let writes = self.lease_writes(caller, &leases)?;
+            let all: Vec<TransitionWrite> = lost.iter().chain(writes.iter()).cloned().collect();
+            if all.is_empty() {
+                break (writes, all);
+            }
+            let relied = leases.iter().flat_map(|l| l.relied.iter().copied());
+            self.store.rely_on_sessions(relied.collect());
+            let probes = self.probes_of(leases.iter().map(|l| &l.record))?;
+            match self.commit_transitions(&all, probes, None) {
+                Ok(()) => break (writes, all),
+                // The session of a sender's ancestor ended since the selection, and
+                // nothing was written. Its deliveries stay as they are (all of that
+                // sender's, so FIFO holds); the next lease settles them. A session
+                // never becomes current again, so every round leaves out at least one.
+                Err(KernelError::Refused(Reason::NotLive)) => {
+                    let before = left_out.len();
+                    let mut kept = Vec::with_capacity(leases.len());
+                    for l in leases {
+                        if self.all_in_force(&l.relied)? {
+                            kept.push(l);
+                        } else {
+                            left_out.push(l.record);
+                        }
+                    }
+                    leases = kept;
+                    if left_out.len() == before {
+                        return Err(KernelError::Internal);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        // A failed read never costs the leases.
+        for d in &left_out {
+            self.wake_recipient(d);
         }
         // Timers start with the commit, not with the response: a lease whose response
         // is lost still lapses after its TTL.
-        for w in &writes {
+        for (w, l) in writes.iter().zip(&leases) {
             if let Some((epoch, _)) = w.lease {
-                self.leases.insert(
-                    w.delivery_id,
-                    (epoch.get(), MonoMs(mono.0.saturating_add(ttl))),
-                );
+                let timer = Timer {
+                    epoch: epoch.get(),
+                    ends: MonoMs(mono.0.saturating_add(ttl)),
+                    swarm: l.record.message_id.swarm,
+                };
+                self.leases.insert(w.delivery_id, timer);
             }
         }
         self.committed()?;
-        let events = self.committed_events(&all)?;
-        let leases: Vec<Lease> = leases.into_iter().map(|(l, ..)| l).collect();
+        let mut events = self.committed_events(&stranded);
+        events.extend(self.committed_events(&all));
+        let leases: Vec<Lease> = leases.into_iter().map(|l| l.lease).collect();
         Ok((to_object(&DriverLeaseResult { leases })?, events))
+    }
+
+    /// The writes that commit `leases`.
+    fn lease_writes(
+        &self,
+        caller: &Caller,
+        leases: &[Planned],
+    ) -> Result<Vec<TransitionWrite>, KernelError> {
+        let mut writes = Vec::with_capacity(leases.len());
+        for l in leases {
+            let record = &l.record;
+            // Each lease records the capability and, for a `kernel` Swarm, the
+            // attachment epoch it was issued under (SPEC §14.2).
+            let access = match self.driver_access(caller, &record.message_id.swarm) {
+                DriverAccess::Refused(r) => return Err(r.error()),
+                access @ DriverAccess::Attached(_) => access,
+            };
+            let attach_epoch = self.attach_epoch_of(caller, &record.message_id.swarm);
+            let holder =
+                Self::holder_for(caller, access, attach_epoch).ok_or(KernelError::Internal)?;
+            writes.push(TransitionWrite {
+                close_lease: false,
+                also_audit: None,
+                delivery_id: record.delivery_id,
+                expected: record.status,
+                expected_lease: record.lease_epoch,
+                next: l.next,
+                lease: Some((l.epoch, holder)),
+                deadline: None,
+                domain: Some(l.domain.clone()),
+                at: self.wall_now(),
+                audit: audit(
+                    "delivery.leased",
+                    format!("{} epoch {}", Self::who(caller), l.epoch.get()),
+                ),
+            });
+        }
+        Ok(writes)
     }
 
     /// The lease of `record` to `session` as it will be after the commit, with its new
@@ -282,28 +400,36 @@ impl<S: Store> Service<S> {
         delivery: &DeliveryRecord,
         session: &SessionRecord,
     ) -> Result<(Lease, LeaseEpoch, DeliveryStatus), KernelError> {
-        let epoch = LeaseEpoch::new(
-            delivery
-                .lease_epoch
-                .checked_add(1)
-                .ok_or(KernelError::Internal)?,
-        )
-        .map_err(|_| KernelError::Internal)?;
+        // A stored epoch without a next one was never issued.
+        let epoch = LeaseEpoch::new(delivery.lease_epoch.saturating_add(1));
+        let epoch = self.decoded(&session.swarm, "delivery", epoch)?;
+        let wire_epoch =
+            self.decoded(&session.swarm, "delivery", Positive::try_from(epoch.get()))?;
         let next = transition(delivery.status, DeliveryEvent::Lease, traits(caller))
             .map_err(|_| KernelError::Internal)?
             .next;
         let stored = self
             .store
             .message(&delivery.message_id)?
-            .ok_or(KernelError::CorruptStore)?;
-        let (mut message, _) = record(&stored)?;
-        message.delivery.state = StateWire::from(next.state);
-        message.delivery.outcome_unknown = next.outcome_unknown;
-        let binding: DriverBinding =
-            serde_json::from_slice(&session.binding).map_err(|_| KernelError::CorruptStore)?;
+            .ok_or_else(|| self.missing("message"))?;
+        let (mut message, _) = self.decoded(&session.swarm, "message", record(&stored))?;
+        let told = told(next, stored.delivery.exposed);
+        message.delivery.state = told.state;
+        message.delivery.outcome_unknown = told.outcome_unknown;
+        message.delivery.exposed = told.exposed;
+        let binding: DriverBinding = self.decoded(
+            &session.swarm,
+            "session",
+            serde_json::from_slice(&session.binding),
+        )?;
+        // Only an attached driver is given work (SPEC §14.8).
+        let attach_epoch = self
+            .attach_epoch_of(caller, &session.swarm)
+            .ok_or(KernelError::Internal)?;
         let lease = Lease {
+            attach_epoch: super::lifecycle::uint(attach_epoch)?,
             delivery_id: Str(delivery.delivery_id),
-            lease_epoch: Positive::try_from(epoch.get()).map_err(|_| KernelError::Internal)?,
+            lease_epoch: wire_epoch,
             lease_ttl_ms: Uint53::try_from(self.config.lease_ttl_ms)
                 .map_err(|_| KernelError::Internal)?,
             message,
@@ -330,140 +456,91 @@ impl<S: Store> Service<S> {
             .saturating_add(1))
     }
 
-    /// Selects deliveries one at a time (SPEC §7.1 `driver.lease`, e2f9a6e) until `max`
-    /// or nothing is eligible. A recipient's candidate is its round-robin choice: the
-    /// eligible FIFO head whose sender was leased to that recipient least recently
-    /// (never counts as least recent), ties by local admission order. Among all
-    /// recipients' candidates the earliest in local admission order wins; a recipient
-    /// blocked by its provider cap is skipped. Everything is re-evaluated after each
-    /// selection. Heads whose sender lost authorization are planned to leave `queued`.
+    /// Selects the deliveries of a lease ([`selection`]) and the writes for
+    /// lost authorization. A Swarm with damaged or missing records leases nothing, and
+    /// the selection starts again without it, so the others get what they would get if
+    /// nothing waited there. A Swarm drops out at most once.
     fn select_leases(
         &mut self,
         caller: &Caller,
         max: usize,
-        grants: &mut Vec<Grant>,
-        lost: &mut Vec<TransitionWrite>,
-    ) -> Result<(), KernelError> {
+    ) -> Result<(Vec<Grant>, Vec<TransitionWrite>), KernelError> {
+        let mut left_out: BTreeSet<SwarmId> = BTreeSet::new();
+        let noted = self.notes.len();
+        let selected = loop {
+            self.contain_damage();
+            let mut grants = Vec::new();
+            let mut lost = Vec::new();
+            let views = self.lease_views(caller, &mut left_out)?;
+            match self.select_from(caller, max, &views, &mut grants, &mut lost)? {
+                None => break (grants, lost),
+                Some(swarm) => {
+                    left_out.insert(swarm);
+                }
+            }
+        };
+        // A round after the first says again what it finds.
+        let mut said = BTreeSet::new();
+        let mut notes = self.notes.split_off(noted.min(self.notes.len()));
+        notes.retain(|n| said.insert(n.clone()));
+        self.notes.append(&mut notes);
+        self.contain_damage();
+        for swarm in left_out {
+            if !self.is_damaged(&swarm) {
+                self.notes
+                    .push(format!("swarm {swarm}: records missing; not leased"));
+            }
+        }
+        Ok(selected)
+    }
+
+    /// The views of the Swarms that this connection may lease from (SPEC §14.2): those that it
+    /// is attached to, and none with an unreadable record. A Swarm whose view cannot be read
+    /// joins `left_out`.
+    fn lease_views(
+        &mut self,
+        caller: &Caller,
+        left_out: &mut BTreeSet<SwarmId>,
+    ) -> Result<Vec<SwarmView>, KernelError> {
         let mut views = Vec::new();
         for swarm in self.scoped_swarms(caller)? {
-            // Only Swarms this session may lease from (SPEC §14.1, §14.2): never a
-            // `kernel` Swarm in a lower session or from an unattached connection,
-            // never a managed `native` one, and nothing from an unreadable record.
-            if let DriverAccess::Refused(r) = self.driver_access(caller, &swarm, true) {
-                if r == DriverRefusal::Corrupt {
+            if self.is_damaged(&swarm) || left_out.contains(&swarm) {
+                continue;
+            }
+            let access = match self.driver_access(caller, &swarm) {
+                DriverAccess::Refused(DriverRefusal::Error(_)) => continue,
+                DriverAccess::Refused(DriverRefusal::Unread(e)) => {
+                    // Only damage leaves the Swarm out. After a read that failed for another
+                    // reason nobody knows whether something waits there.
+                    self.contained::<()>(Err(e))?;
                     self.notes.push(format!(
                         "swarm {swarm}: authority record unreadable; not leased"
                     ));
+                    continue;
                 }
+                access @ DriverAccess::Attached(_) => access,
+            };
+            let view = self.swarm_view(swarm);
+            let Some(view) = self.contained(view)? else {
+                left_out.insert(swarm);
                 continue;
-            }
-            if let Some(view) = self.swarm_view(swarm)? {
+            };
+            if let Some(mut view) = view {
+                if let DriverAccess::Attached(_) = access {
+                    let own = caller
+                        .driver_id()
+                        .and_then(|d| self.attachments.get(&swarm, &d));
+                    view.declared = Some(own.map(|a| a.kinds.clone()).unwrap_or_default());
+                }
                 views.push(view);
             }
         }
-        let driver = caller.driver_id();
-        // A local service counter above every stored lane position.
-        let mut served = views
-            .iter()
-            .flat_map(|v| v.lanes.values().flat_map(|l| l.values().copied()))
-            .max()
-            .unwrap_or(0);
-        while grants.len() < max {
-            // (view index, delivery index) of the best candidate so far.
-            let mut best: Option<(usize, usize, u64)> = None;
-            let mut denied: Option<(usize, usize)> = None;
-            'views: for (vi, v) in views.iter().enumerate() {
-                for (recipient, heads) in v.heads() {
-                    let Some(session) = v.session_of(recipient) else {
-                        continue;
-                    };
-                    if Some(session.driver) != driver || !v.has_slot(session) {
-                        continue;
-                    }
-                    // A member that cannot work, or whose one probe is open, has no
-                    // eligible delivery (SPEC §14.15).
-                    if v.outages.get(recipient).is_some_and(|r| !r.may_lease()) {
-                        continue;
-                    }
-                    let lane = v.lanes.get(recipient);
-                    let Some((di, d)) = heads
-                        .iter()
-                        .filter(|di| !v.skipped.contains(di))
-                        .filter_map(|&di| v.pending.get(di).map(|d| (di, d)))
-                        .min_by_key(|(_, d)| {
-                            let order = lane.and_then(|l| l.get(&d.sender)).copied();
-                            (order.unwrap_or(0), d.admission_order)
-                        })
-                    else {
-                        continue;
-                    };
-                    if !v.allowed(d) {
-                        denied = Some((vi, di));
-                        break 'views;
-                    }
-                    if best.is_none_or(|(_, _, order)| d.admission_order < order) {
-                        best = Some((vi, di, d.admission_order));
-                    }
-                }
-            }
-            if let Some((vi, di)) = denied {
-                let slot = views.get_mut(vi).and_then(|v| v.pending.get_mut(di));
-                let d = slot.ok_or(KernelError::Internal)?;
-                let holder = DriverTraits {
-                    idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),
-                };
-                let note = audit("delivery.authorization_lost", d.delivery_id.to_string());
-                match self.plan(d, DeliveryEvent::AuthorizationLost, holder, note)? {
-                    Some(w) => {
-                        d.status = w.next;
-                        lost.push(w);
-                    }
-                    None => return Err(KernelError::Internal),
-                }
-                continue;
-            }
-            let Some((vi, di, _)) = best else {
-                break;
-            };
-            let v = views.get(vi).ok_or(KernelError::Internal)?;
-            let d = v.pending.get(di).ok_or(KernelError::Internal)?.clone();
-            let session = v
-                .session_of(&d.recipient)
-                .ok_or(KernelError::Internal)?
-                .clone();
-            // An item that could never fit (max_frame lowered after its admission) is
-            // skipped without counting against `max`. It stays queued in `pending`, so
-            // its pair's later messages stay behind it (FIFO, SPEC §7, f416c6e).
-            let size = self.lease_size(caller, &d, &session)?;
-            if size.saturating_add(RESPONSE_OVERHEAD) > self.config.max_frame {
-                self.note_oversized(&d, size);
-                if let Some(v) = views.get_mut(vi) {
-                    v.skipped.insert(di);
-                }
-                continue;
-            }
-            let v = views.get_mut(vi).ok_or(KernelError::Internal)?;
-            served = served.checked_add(1).ok_or(KernelError::Internal)?;
-            v.lanes
-                .entry(d.recipient.clone())
-                .or_default()
-                .insert(d.sender.clone(), served);
-            v.occupied.insert(session.session_id);
-            if let Some(r) = v.outages.get_mut(&d.recipient) {
-                *r = r.with_probe(d.delivery_id);
-            }
-            if let Some(slot) = v.pending.get_mut(di) {
-                slot.status =
-                    DeliveryStatus::new(DeliveryState::Dispatching, d.status.outcome_unknown);
-            }
-            grants.push(Grant { record: d, session });
-        }
-        Ok(())
+        Ok(views)
     }
 
     /// What `swarm.status` reports from the lease view (SPEC §14.11: "computed as
     /// for `driver.lease`"): the members, the `queued` and `dispatching` deliveries,
-    /// and the occupied current sessions per provider, exactly as a lease counts
+    /// and the occupied current sessions per pool, exactly as a lease counts
     /// them. `None` without a policy. Bounded like the lease view (P3-10b3).
     pub(crate) fn status_view(
         &mut self,
@@ -472,13 +549,13 @@ impl<S: Store> Service<S> {
         let Some(view) = self.swarm_view(swarm)? else {
             return Ok(None);
         };
-        let mut occupied: BTreeMap<ProviderId, u64> = BTreeMap::new();
+        let mut occupied: BTreeMap<PoolId, u64> = BTreeMap::new();
         for s in view
             .sessions
             .iter()
             .filter(|s| view.occupied.contains(&s.session_id))
         {
-            if let Some(p) = view.provider_of(s) {
+            if let Some(p) = view.pool_of(s) {
                 let n = occupied.entry(p).or_default();
                 *n = n.saturating_add(1);
             }
@@ -497,10 +574,10 @@ impl<S: Store> Service<S> {
         };
         let live = self.live(&swarm)?;
         let open = [DeliveryState::Queued, DeliveryState::Dispatching];
-        let pending = self.store.deliveries_in(&swarm, &open)?;
+        let pending = self.store.deliveries_open(&swarm, &open)?;
         // The current sessions a lease consults (P3-10b3): the pending recipients'
         // (lease targets, and the `dispatching` holds) and those this Swarm's
-        // occupancy reports mark busy (the provider counts). No other current
+        // occupancy reports mark busy (the pool counts). No other current
         // session is a target or occupied, so none other is read.
         let recipients: BTreeSet<MemberId> = pending.iter().map(|d| d.recipient.clone()).collect();
         let mut by_id: BTreeMap<SessionId, SessionRecord> = self
@@ -534,6 +611,11 @@ impl<S: Store> Service<S> {
             }
         }
         let sessions: Vec<SessionRecord> = by_id.into_values().collect();
+        let mut kinds = BTreeMap::new();
+        for s in &sessions {
+            let kind = self.decoded(&swarm, "session", session_kind(s))?;
+            kinds.insert(s.session_id, kind);
+        }
         let mut occupied: BTreeSet<SessionId> = sessions
             .iter()
             .filter(|s| {
@@ -552,23 +634,33 @@ impl<S: Store> Service<S> {
             })
             .map(|s| s.session_id)
             .collect();
+        // A dispatching delivery holds the session its lease was issued for, never a
+        // replacement (Lead #224 B1). A lease that names no session holds none: it is never
+        // guessed onto the recipient's current one, also not one in the same domain (SPEC
+        // §15.9, Lead #275 D2).
         for d in pending
             .iter()
             .filter(|d| d.status.state == DeliveryState::Dispatching)
         {
-            if let Some(s) = sessions.iter().find(|s| s.member == d.recipient) {
+            let Some(l) = d.domain.session else {
+                continue;
+            };
+            let held = sessions
+                .iter()
+                .find(|s| s.session_id == l.session_id && s.epoch.get() == l.epoch);
+            if let Some(s) = held {
                 occupied.insert(s.session_id);
             }
         }
         // A terminated lineage member's occupied session still counts against its
-        // provider; `members()` reads live generations only, so its provider comes
+        // pool; `members()` reads live generations only, so its pool comes
         // from one point read of its latest generation (P3-10b3).
         if members.kernel {
             for s in sessions.iter().filter(|s| occupied.contains(&s.session_id)) {
-                if members.provider(&s.member).is_none()
+                if members.pool_of(&s.member).is_none()
                     && let Some(m) = self.latest_lineage(&swarm, &s.member)?
                 {
-                    members.retired.insert(s.member.clone(), m.provider);
+                    members.retired.insert(s.member.clone(), m.pool);
                 }
             }
         }
@@ -618,17 +710,38 @@ impl<S: Store> Service<S> {
             lanes,
             skipped,
             outages,
+            declared: None,
+            kinds,
         }))
     }
 
     // ------------------------------------------------------------ driver.report
 
     pub(crate) fn driver_report(&mut self, caller: &Caller, p: DriverReportParams) -> Outcome {
+        self.once_more(|s| s.report_once(caller, &p))
+    }
+
+    fn report_once(&mut self, caller: &Caller, p: &DriverReportParams) -> Outcome {
         let d = self.leased_to_caller(caller, &p.delivery_id.0)?;
         self.lease_gate(caller, &d.message_id.swarm, d.lease_holder, true)?;
-        let event = match p.outcome {
+        // A stranded delivery past its deadline expires first (SPEC §15.9): the
+        // report then meets the terminal rule.
+        let d = self.expire_stranded_first(d)?;
+        self.driver_report_on(caller, p, d)
+    }
+
+    /// `driver.report` on the stored record `d` (SPEC §7.1).
+    fn driver_report_on(
+        &mut self,
+        caller: &Caller,
+        p: &DriverReportParams,
+        d: DeliveryRecord,
+    ) -> Outcome {
+        let event = match &p.outcome {
             ReportOutcome::HandedOff {} => DeliveryEvent::ReportHandedOff,
-            ReportOutcome::Refused { retryable, .. } => DeliveryEvent::ReportRefused { retryable },
+            ReportOutcome::Refused { retryable, .. } => DeliveryEvent::ReportRefused {
+                retryable: *retryable,
+            },
             ReportOutcome::Uncertain { .. } => DeliveryEvent::ReportUncertain,
         };
         let context = ReportContext {
@@ -636,11 +749,7 @@ impl<S: Store> Service<S> {
             lease_epoch: d.lease_epoch,
             lease_open: d.lease_open,
         };
-        let state = |status: DeliveryStatus| -> Result<_, KernelError> {
-            to_object(&StateResult {
-                state: StateWire::from(status.state),
-            })
-        };
+        let state = |status: DeliveryStatus| to_object(&told(status, d.exposed));
         match gate_report(context, p.lease_epoch.get(), event) {
             Ok(ReportGate::Repeat) => Ok((state(d.status)?, Vec::new())),
             Ok(ReportGate::Apply) => {
@@ -648,15 +757,18 @@ impl<S: Store> Service<S> {
                     "driver.report",
                     format!("{} epoch {}", Self::who(caller), d.lease_epoch),
                 );
-                let Some(w) = self.plan(&d, event, leased_traits(&d), note)? else {
+                let Some(mut w) = self.plan(&d, event, leased_traits(&d), note)? else {
                     return Ok((state(d.status)?, Vec::new()));
                 };
+                says_state(&mut w);
                 self.commit_transitions(std::slice::from_ref(&w), Vec::new(), None)?;
+                // The report committed: what follows only reads, and a failed read
+                // keeps the reply (EVENTS-AUDIT).
                 if w.next.state == DeliveryState::HandedOff {
-                    self.hold_after_handoff(&d)?;
+                    self.hold_leased_session(&d);
                 }
                 self.committed()?;
-                let events = self.committed_events(std::slice::from_ref(&w))?;
+                let events = self.committed_events(std::slice::from_ref(&w));
                 Ok((state(w.next)?, events))
             }
             Err(ErrorCode::Conflict) => {
@@ -678,25 +790,56 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// After a `handed_off` report the recipient's session counts as `running` until
-    /// the driver's next occupancy report for it, so the slot does not look free
-    /// before that report (SPEC §7.1, e2f9a6e; the plugin's `reserved` flag).
-    fn hold_after_handoff(&mut self, d: &DeliveryRecord) -> Result<(), KernelError> {
-        if let Some(s) = self
+    /// After a `handed_off` report, or an acknowledgement before the report, the
+    /// recipient's session counts as `running` until the driver's next occupancy report
+    /// for it, so the slot does not look free before that report (SPEC §7.1, e2f9a6e,
+    /// §15.9; the plugin's `reserved` flag). `d` is the delivery before the change. The
+    /// change is committed, so a read that fails is no error; the slot then counts as taken.
+    ///
+    /// Only for the exact session the lease was issued for, while it is still the
+    /// member's current session and owned by the lease holder (Lead #224 B1). A late
+    /// handoff after a reset, to another owner or to a new epoch of the same owner,
+    /// settles the delivery and nothing else: the replacement's occupancy is its own
+    /// driver's report.
+    pub(super) fn hold_leased_session(&mut self, d: &DeliveryRecord) {
+        let (Some(leased), Some(holder)) = (d.domain.session, d.lease_holder) else {
+            return;
+        };
+        let current = self
             .store
-            .current_session(&d.message_id.swarm, &d.recipient)?
-        {
+            .current_session(&d.message_id.swarm, &d.recipient);
+        let Ok(epoch) = Epoch::new(leased.epoch) else {
+            return;
+        };
+        let theirs = match current {
+            Ok(s) => s.is_some_and(|s| {
+                s.session_id == leased.session_id
+                    && s.epoch == epoch
+                    && s.owner.driver() == Some(holder.driver)
+            }),
+            // Nobody knows whether it is still that session. If it is, a free slot would be
+            // wrong; if it is not, nobody asks for it any more: a session ID has one epoch.
+            Err(e) => {
+                self.notes.push(format!(
+                    "the session after the handoff of {} could not be read ({}): its slot counts \
+                     as taken until the driver reports",
+                    d.delivery_id,
+                    KernelError::from(e).code()
+                ));
+                true
+            }
+        };
+        if theirs {
             self.occupancy.insert(
-                s.session_id,
+                leased.session_id,
                 Occupancy {
-                    swarm: s.swarm,
-                    epoch: s.epoch,
+                    swarm: d.message_id.swarm,
+                    epoch,
                     state: swarm_kernel_proto::wire::OccupancyState::Running,
                     held: true,
                 },
             );
         }
-        Ok(())
     }
 
     // ------------------------------------------------------------ driver.reconcile
@@ -715,23 +858,10 @@ impl<S: Store> Service<S> {
         let mut updates = Vec::new();
         let mut stale = Vec::new();
         for e in entries {
-            let session = self.store.session(&e.session.session_id.0)?;
-            let current = match &session {
-                Some(s)
-                    if Some(s.driver) == caller.driver_id()
-                        && self.scoped(caller, &s.swarm)?
-                        && !matches!(
-                            self.driver_access(caller, &s.swarm, false),
-                            DriverAccess::Refused(_)
-                        ) =>
-                {
-                    self.store
-                        .current_session(&s.swarm, &s.member)?
-                        .filter(|c| {
-                            c.session_id == s.session_id && c.epoch.get() == e.session.epoch.get()
-                        })
-                }
-                _ => None,
+            let current = match self.reportable(caller, &e.session) {
+                // The session's Swarm is damaged: it is served to nobody.
+                Err(KernelError::CorruptStore(_)) => None,
+                current => current?,
             };
             match current {
                 Some(s) => {
@@ -758,6 +888,37 @@ impl<S: Store> Service<S> {
         })
     }
 
+    /// The session `named` of an occupancy entry, when it is a current session the
+    /// caller bound in a Swarm it may act in.
+    fn reportable(
+        &self,
+        caller: &Caller,
+        named: &SessionRef,
+    ) -> Result<Option<SessionRecord>, KernelError> {
+        let Some(s) = self.store.session(&named.session_id.0)? else {
+            return Ok(None);
+        };
+        let may_act = s
+            .owner
+            .driver()
+            .is_some_and(|d| Some(d) == caller.driver_id())
+            && !self.kind_undeclared(caller, &s.swarm, &s)
+            && self.scoped(caller, &s.swarm)?
+            && unless_ignored(self.lease_gate(caller, &s.swarm, None, false))?.is_some();
+        if !may_act {
+            return Ok(None);
+        }
+        let current = self.store.current_session(&s.swarm, &s.member)?;
+        Ok(current.filter(|c| c.session_id == s.session_id && c.epoch.get() == named.epoch.get()))
+    }
+
+    /// Drops what a call planned for Swarms whose damage it met on the way.
+    fn keep_served_occupancy(&mut self, plan: &mut OccupancyPlan) {
+        self.contain_damage();
+        plan.updates.retain(|(_, o)| !self.is_damaged(&o.swarm));
+        plan.idle.retain(|(swarm, _)| !self.is_damaged(swarm));
+    }
+
     fn apply_occupancy(&mut self, updates: OccupancyUpdates) {
         self.occupancy.extend(updates);
     }
@@ -770,12 +931,48 @@ impl<S: Store> Service<S> {
         }
     }
 
+    /// With evidence about intents the store's write lock is held from the first read to the
+    /// commit: everything is stored together or nothing is. The answer names each delivery that
+    /// the call changed, and the repeat of a call that failed could not name one again.
     pub(crate) fn driver_reconcile(
         &mut self,
         caller: &Caller,
         p: DriverReconcileParams,
     ) -> Outcome {
-        let occupancy = self.plan_occupancy(caller, &p.sessions)?;
+        if p.intents.as_ref().is_none_or(Vec::is_empty) {
+            let done = self.reconcile_once(caller, &p)?;
+            return self.reconciled(done);
+        }
+        let told = self.stranded.len();
+        self.store.hold_writes()?;
+        let done = self.reconcile_once(caller, &p);
+        let kept = self.store.release_writes(done.is_ok());
+        if done.is_err() || kept.is_err() {
+            // What these deliveries became is not stored.
+            self.stranded.truncate(told);
+        }
+        let done = done?;
+        kept?;
+        self.reconciled(done)
+    }
+
+    /// What follows the commit, never a failed call.
+    fn reconciled(&mut self, done: Reconciled) -> Outcome {
+        for id in &done.intents {
+            self.intent_leases.remove(id);
+        }
+        self.apply_occupancy(done.occupancy);
+        self.committed()?;
+        let events = self.committed_events(&done.writes);
+        Ok((done.result, events))
+    }
+
+    fn reconcile_once(
+        &mut self,
+        caller: &Caller,
+        p: &DriverReconcileParams,
+    ) -> Result<Reconciled, KernelError> {
+        let mut occupancy = self.plan_occupancy(caller, &p.sessions)?;
         // Apply entries in order on a working copy, so two entries for one delivery
         // compose; all changes then commit in one transaction.
         let mut working: BTreeMap<_, DeliveryRecord> = BTreeMap::new();
@@ -784,20 +981,36 @@ impl<S: Store> Service<S> {
             let id = e.delivery_id.0;
             let d = match working.get(&id) {
                 Some(d) => d.clone(),
-                None => match self.leased_to_caller(caller, &id) {
-                    // Entries for a Swarm this connection may not act on are ignored
-                    // (SPEC §14.2), as are other drivers' and unknown ones.
-                    Ok(d)
-                        if self
-                            .lease_gate(caller, &d.message_id.swarm, d.lease_holder, false)
-                            .is_ok() =>
-                    {
-                        d
-                    }
-                    Ok(_) | Err(KernelError::NotFound) => continue,
-                    Err(err) => return Err(err),
-                },
+                None => {
+                    let found = self.leased_to_caller(caller, &id).and_then(|d| {
+                        self.lease_gate(caller, &d.message_id.swarm, d.lease_holder, false)?;
+                        Ok(d)
+                    });
+                    let Some(d) = unless_ignored(found)? else {
+                        continue;
+                    };
+                    // Expiry first (SPEC §15.9): evidence cannot win after the deadline of a
+                    // stranded delivery.
+                    let settled = self.expire_stranded_first(d);
+                    let Some(d) = self.contained(settled)? else {
+                        continue;
+                    };
+                    d
+                }
             };
+            // Evidence counts only from the principal of the delivery's domain, from
+            // an attachment that declares the domain's kind, for its open lease (SPEC
+            // §15.4 "Who may give evidence"). Entries for anything else are ignored.
+            let declared = caller
+                .driver_id()
+                .and_then(|x| self.attachments.get(&d.message_id.swarm, &x))
+                .map(|a| a.kinds.clone());
+            let from_domain = caller.driver_id().is_some_and(|principal| {
+                may_give_delivery_evidence(&d.domain, d.lease_open, &principal, declared.as_deref())
+            });
+            if !from_domain {
+                continue;
+            }
             let live_lease = d.lease_epoch == e.lease_epoch.get()
                 && d.lease_open
                 && matches!(
@@ -811,19 +1024,22 @@ impl<S: Store> Service<S> {
                 "driver.reconcile",
                 format!("{} epoch {}", Self::who(caller), d.lease_epoch),
             );
-            if let Some(w) = self.plan(&d, e.evidence.event(), leased_traits(&d), note)? {
+            let planned = self.plan(&d, e.evidence.event(), leased_traits(&d), note);
+            if let Some(Some(w)) = self.contained(planned)? {
                 let mut next = d.clone();
-                next.lease_open = swarm_kernel_core::delivery::lease_open_after(
-                    d.lease_open,
-                    d.status.state,
-                    w.next.state,
-                );
+                next.lease_open = !w.close_lease
+                    && swarm_kernel_core::delivery::lease_open_after(
+                        d.lease_open,
+                        d.status.state,
+                        w.next.state,
+                    );
                 next.status = w.next;
                 working.insert(id, next);
                 match writes.iter_mut().find(|x| x.delivery_id == id) {
                     // A second change to one delivery: keep the first expectation.
                     Some(existing) => {
                         existing.next = w.next;
+                        existing.close_lease |= w.close_lease;
                         existing.deadline = w.deadline.or(existing.deadline);
                     }
                     None => writes.push(w),
@@ -832,30 +1048,50 @@ impl<S: Store> Service<S> {
         }
         // Deliveries first, then sessions: an `idle` in the same call as the evidence
         // of a probe closes it (SPEC §14.15).
-        let closed = self.probes_closed_by_idle(&occupancy.idle, &writes)?;
+        self.keep_served_occupancy(&mut occupancy);
+        let mut closed = self.probes_closed_by_idle(&occupancy.idle, &writes)?;
+        // Nothing is settled in a Swarm whose damage a later entry met.
+        self.keep_served_occupancy(&mut occupancy);
+        writes.retain(|w| {
+            let swarm = working.get(&w.delivery_id).map(|d| d.message_id.swarm);
+            !swarm.is_some_and(|s| self.is_damaged(&s))
+        });
+        writes.iter_mut().for_each(says_state);
+        closed.retain(|w| !self.is_damaged(&w.swarm));
+        let resolved = writes.iter().map(|w| {
+            let exposed = working.get(&w.delivery_id).is_some_and(|d| d.exposed);
+            let told = told(w.next, exposed);
+            ResolvedDelivery {
+                delivery_id: Str(w.delivery_id),
+                state: told.state,
+                outcome_unknown: told.outcome_unknown,
+                exposed: told.exposed,
+            }
+        });
+        let result = to_object(&DriverReconcileResult {
+            resolved: resolved.collect(),
+            stale_sessions: std::mem::take(&mut occupancy.stale),
+        })?;
+        // With both marks an entry can be longer than its evidence was. Nothing repeats this
+        // answer, so it has to arrive.
+        if encoded_len(&result)?.saturating_add(ENVELOPE) > self.config.max_frame {
+            return Err(invalid(
+                "the answer would not fit one frame: send fewer deliveries in one call",
+            ));
+        }
         if !writes.is_empty() || !closed.is_empty() {
             self.commit_transitions(&writes, closed, None)?;
         }
-        // 0.3: intent evidence, one lifecycle transaction per `kernel` Swarm.
-        if let Some(intents) = &p.intents {
-            self.reconcile_intents(caller, intents)?;
-        }
-        // Occupancy and timers follow the committed state, never a failed call.
-        self.apply_occupancy(occupancy.updates);
-        self.committed()?;
-        let events = self.committed_events(&writes)?;
-        let resolved = writes
-            .iter()
-            .map(|w| ResolvedDelivery {
-                delivery_id: Str(w.delivery_id),
-                state: StateWire::from(w.next.state),
-            })
-            .collect();
-        let result = DriverReconcileResult {
-            resolved,
-            stale_sessions: occupancy.stale,
+        let intents = match &p.intents {
+            Some(intents) => self.reconcile_intents(caller, intents)?,
+            None => Vec::new(),
         };
-        Ok((to_object(&result)?, events))
+        Ok(Reconciled {
+            writes,
+            intents,
+            occupancy: occupancy.updates,
+            result,
+        })
     }
 
     // ------------------------------------------------------------ driver.occupancy
@@ -869,8 +1105,11 @@ impl<S: Store> Service<S> {
         // The only store write ends an open probe (SPEC §14.15); the occupancy is
         // applied after it, never for a failed call. Every read that can fail the call
         // comes before the write, so a stored change is never answered with an error.
-        let occupancy = self.plan_occupancy(caller, &p.sessions)?;
-        let closed = self.probes_closed_by_idle(&occupancy.idle, &[])?;
+        let mut occupancy = self.plan_occupancy(caller, &p.sessions)?;
+        self.keep_served_occupancy(&mut occupancy);
+        let mut closed = self.probes_closed_by_idle(&occupancy.idle, &[])?;
+        self.keep_served_occupancy(&mut occupancy);
+        closed.retain(|w| !self.is_damaged(&w.swarm));
         // A session that became idle may take queued work: the hint is tagged by
         // the Swarm of each current idle session (stale entries name no Swarm the
         // caller may act in, so they raise none), unless its member cannot work. A
@@ -880,7 +1119,8 @@ impl<S: Store> Service<S> {
             let ends = closed
                 .iter()
                 .any(|w| w.swarm == *swarm && w.member == *member);
-            if ends || !self.is_blocked(swarm, member)? {
+            let blocked = self.is_blocked(swarm, member);
+            if ends || self.contained(blocked)? == Some(false) {
                 idle.insert(*swarm);
             }
         }
@@ -904,11 +1144,47 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: DeliveryResolveParams,
     ) -> Outcome {
+        self.once_more(|s| s.resolve_once(caller, &p))
+    }
+
+    /// Refuses with what [`sender_allowed`] finds lost, because the next lease would only end
+    /// the delivery again. A sender without a session, or with a suspended one, may still send.
+    pub(crate) fn sender_may_still(
+        &self,
+        d: &DeliveryRecord,
+        members: &Members,
+    ) -> Result<(), KernelError> {
+        let live = self.live_among(&d.message_id.swarm, members)?;
+        Self::sender_may_still_with(d, members, &live)
+    }
+
+    pub(crate) fn sender_may_still_with(
+        d: &DeliveryRecord,
+        members: &Members,
+        live: &Live,
+    ) -> Result<(), KernelError> {
+        if sender_allowed(members, live, d) != SenderCheck::Lost {
+            return Ok(());
+        }
+        if !members.reachable(&d.recipient) {
+            return Err(not_found());
+        }
+        let chain = live.assuming(&d.sender);
+        let to = Action::MessageSend { to: &d.recipient };
+        check(authorize(
+            &members.effective(),
+            &chain.once_accepted(),
+            &d.sender,
+            to,
+        ))
+    }
+
+    fn resolve_once(&mut self, caller: &Caller, p: &DeliveryResolveParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let key = Self::op_key(caller, Method::DeliveryResolve, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
-        if let Some(result) = self.replay(&key, &digest)? {
+        let digest = Self::params_digest(p)?;
+        if let Some(result) = self.replay(caller, &key, &digest)? {
             return Ok((result, Vec::new()));
         }
         let d = self
@@ -916,19 +1192,42 @@ impl<S: Store> Service<S> {
             .delivery(&p.delivery_id.0)?
             .filter(|d| d.message_id.swarm == swarm)
             .ok_or_else(not_found)?;
+        self.still_approved(&Facts::of_delivery(&d))?;
         let event = match (p.action, p.accept_duplicate) {
-            (ResolveAction::Abandon, Some(_)) => {
+            (ResolveAction::Abandon | ResolveAction::Cancel, Some(_)) => {
                 return Err(invalid("accept_duplicate applies only to requeue"));
             }
             (ResolveAction::Abandon, None) => DeliveryEvent::OperatorAbandon,
+            (ResolveAction::Cancel, None) => DeliveryEvent::OperatorCancel,
             (ResolveAction::Requeue, accept) => DeliveryEvent::OperatorRequeue {
                 accept_duplicate: accept.unwrap_or(false),
             },
         };
-        if d.status.state != DeliveryState::Uncertain {
+        // Expiry first (SPEC §15.9): a stranded delivery past its deadline is
+        // `expired`, and the resolve then gets `conflict`.
+        let d = self.expire_stranded_first(d)?;
+        if p.action == ResolveAction::Cancel {
+            // A driver that leased it first has won.
+            if d.status.state != DeliveryState::Queued {
+                return Err(KernelError::Conflict(
+                    "only a waiting delivery can be canceled",
+                ));
+            }
+        } else if d.status.state != DeliveryState::Uncertain {
             return Err(KernelError::Conflict(
-                "only an uncertain delivery can be resolved",
+                "only an uncertain delivery can be abandoned or queued again",
             ));
+        }
+        // No cross-domain requeue (SPEC §15.9): only an unstranded delivery whose
+        // recipient's current session is in its domain, `accept_duplicate` or not.
+        if p.action == ResolveAction::Requeue {
+            let current = self.recipient_domain(&d)?;
+            if !may_requeue(&d.domain, current.as_ref()) {
+                return Err(refused(Reason::OwnerChanged));
+            }
+            // Not for a sender that the next lease would refuse (SPEC §8).
+            let members = self.members(&swarm)?.ok_or_else(not_found)?;
+            self.sender_may_still(&d, &members)?;
         }
         let last = DriverTraits {
             idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),
@@ -937,25 +1236,34 @@ impl<S: Store> Service<S> {
             KernelError::Conflict("requeue without idempotent_deliver needs accept_duplicate")
         })?;
         let w = TransitionWrite {
+            close_lease: false,
+            also_audit: None,
             delivery_id: d.delivery_id,
             expected: d.status,
             expected_lease: d.lease_epoch,
             next: next.next,
             lease: None,
             deadline: self.deadline_after(&d, next.next.state)?,
+            domain: None,
             at: self.wall_now(),
             audit: audit(
                 "delivery.resolved",
-                format!("{} {:?}", Self::who(caller), p.action),
+                format!("{} {:?}{}", Self::who(caller), p.action, self.authorized()),
             ),
         };
-        let result = to_object(&StateResult {
-            state: StateWire::from(w.next.state),
-        })?;
+        let result = to_object(&told(w.next, d.exposed))?;
         let op = self.operation(key, digest, &result)?;
         self.commit_transitions(std::slice::from_ref(&w), Vec::new(), Some(op))?;
         self.committed()?;
-        let events = self.committed_events(std::slice::from_ref(&w))?;
+        let events = self.committed_events(std::slice::from_ref(&w));
         Ok((result, events))
     }
+}
+
+/// Adds to the event of a driver's evidence what the delivery is now, before what stranded it. A
+/// start knows an older row by it, also one that was `uncertain` before (SPEC §15.11).
+fn says_state(w: &mut TransitionWrite) {
+    let detail = &mut w.audit.detail;
+    let at = detail.find(" stranded ").unwrap_or(detail.len());
+    detail.insert_str(at, &format!(" state {}", w.next.state.as_str()));
 }

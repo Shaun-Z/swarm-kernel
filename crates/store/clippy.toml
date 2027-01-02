@@ -1,0 +1,5 @@
+# As the one of the workspace, without its `disallowed-methods`: a store may meet damage.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

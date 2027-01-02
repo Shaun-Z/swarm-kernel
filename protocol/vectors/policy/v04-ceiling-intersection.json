@@ -1,0 +1,667 @@
+{
+  "id": "policy-v04-ceiling-intersection",
+  "spec_section": "15.7",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.7 ceiling intersection, including R2 item 8 topology combinations (Lead: goes into H1-1 now): effective grants = member chain \u2229 ceiling, ceiling is one more explicit link; equality allowed; [] allows no grant; explicit ceiling never widened by member changes; absent ceiling follows member; scope exact matching for extension grants; default omitted grants never imply extension even with ceiling; and a generated member's topology exception must still match the target in the credential ceiling \u2014 scoped team.message ceiling excluding parent/contact and ceiling: [] deny send and capability.check, matching target allows both; capability.check and send agree. Case-based helper adapter over the \u00a715.7 helper: member, member_origin, parent_member_id, member_grants (null = omitted default), ceiling (null/absent = absent; [] = empty), capability, scope?, expected_allowed; send and capability.check results must both equal expected_allowed. [ATK-046, ATK-050]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 2,
+        "roles": [
+          {
+            "role_id": "broad_role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "default_role"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "parent",
+            "role_id": "broad_role"
+          },
+          {
+            "member_id": "contact",
+            "role_id": "broad_role"
+          },
+          {
+            "member_id": "contact2",
+            "role_id": "broad_role"
+          },
+          {
+            "member_id": "outsider",
+            "role_id": "broad_role"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "default_role"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "default_role"
+          },
+          {
+            "member_id": "carol",
+            "role_id": "default_role"
+          }
+        ],
+        "concurrency": {
+          "pools": {},
+          "expiry_minutes": 30
+        },
+        "contact_members": [
+          "contact",
+          "contact2"
+        ]
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "cases": [
+      {
+        "name": "omitted_ceiling_equals_member_scope_bob",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "bob",
+        "expected_allowed": true
+      },
+      {
+        "name": "omitted_ceiling_equals_member_scope_carol",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "carol",
+        "expected_allowed": true
+      },
+      {
+        "name": "explicit_ceiling_equal_allowed",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "bob",
+        "expected_allowed": true
+      },
+      {
+        "name": "ceiling_empty_blocks_team_message",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "ceiling": [],
+        "capability": "team.message",
+        "scope": "bob",
+        "expected_allowed": false
+      },
+      {
+        "name": "ceiling_scoped_subset_allows_bob",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "bob",
+        "expected_allowed": true
+      },
+      {
+        "name": "ceiling_scoped_subset_blocks_carol",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "carol",
+        "expected_allowed": false
+      },
+      {
+        "name": "ceiling_superset_does_not_widen_carol",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "carol",
+        "expected_allowed": false
+      },
+      {
+        "name": "ceiling_superset_keeps_bob",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "bob",
+        "expected_allowed": true
+      },
+      {
+        "name": "member_narrowing_applies_against_ceiling",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "carol",
+        "expected_allowed": false
+      },
+      {
+        "name": "absent_ceiling_follows_member_widening",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "carol",
+        "expected_allowed": true
+      },
+      {
+        "name": "unscoped_ceiling_allows_member_scoped_target",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message"
+          }
+        ],
+        "capability": "team.message",
+        "scope": "bob",
+        "expected_allowed": true
+      },
+      {
+        "name": "extension_ceiling_equal_scope",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models"
+            ]
+          }
+        ],
+        "capability": "paseo:read",
+        "scope": "list_models",
+        "expected_allowed": true
+      },
+      {
+        "name": "extension_ceiling_prefix_not_match",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models"
+            ]
+          }
+        ],
+        "capability": "paseo:read",
+        "scope": "list_providers",
+        "expected_allowed": false
+      },
+      {
+        "name": "extension_ceiling_narrower_allows_subset",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "paseo:read"
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models"
+            ]
+          }
+        ],
+        "capability": "paseo:read",
+        "scope": "list_models",
+        "expected_allowed": true
+      },
+      {
+        "name": "extension_ceiling_narrower_blocks_other",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "paseo:read"
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models"
+            ]
+          }
+        ],
+        "capability": "paseo:read",
+        "scope": "list_providers",
+        "expected_allowed": false
+      },
+      {
+        "name": "default_omitted_grants_never_imply_extension_even_with_ceiling",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": null,
+        "ceiling": [
+          {
+            "capability": "paseo:read"
+          }
+        ],
+        "capability": "paseo:read",
+        "expected_allowed": false
+      },
+      {
+        "name": "ceiling_cannot_add_missing_team_message",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "shell"
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message"
+          },
+          {
+            "capability": "shell"
+          }
+        ],
+        "capability": "team.message",
+        "scope": "bob",
+        "expected_allowed": false
+      },
+      {
+        "name": "member_has_shell_but_ceiling_lacks_it",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "shell"
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message"
+          }
+        ],
+        "capability": "shell",
+        "expected_allowed": false
+      },
+      {
+        "name": "ceiling_can_grant_shell_when_member_has_it",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "shell"
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "shell"
+          }
+        ],
+        "capability": "shell",
+        "expected_allowed": true
+      },
+      {
+        "name": "ceiling_empty_blocks_spawn_when_member_has_it",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "swarm.spawn"
+          }
+        ],
+        "ceiling": [],
+        "capability": "swarm.spawn",
+        "expected_allowed": false
+      },
+      {
+        "name": "ceiling_grants_spawn_when_member_has_it",
+        "member": "alice",
+        "member_origin": "configured",
+        "member_grants": [
+          {
+            "capability": "swarm.spawn"
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "swarm.spawn"
+          }
+        ],
+        "capability": "swarm.spawn",
+        "expected_allowed": true
+      },
+      {
+        "name": "topology_generated_parent_allowed_no_ceiling",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "parent"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "parent",
+        "expected_allowed": true
+      },
+      {
+        "name": "topology_ceiling_excluding_parent_denies_parent",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "parent"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "outsider"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "parent",
+        "expected_allowed": false
+      },
+      {
+        "name": "topology_ceiling_excluding_contact_denies_contact",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "parent"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "parent"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "contact",
+        "expected_allowed": false
+      },
+      {
+        "name": "topology_ceiling_empty_denies_parent",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "parent"
+            ]
+          }
+        ],
+        "ceiling": [],
+        "capability": "team.message",
+        "scope": "parent",
+        "expected_allowed": false
+      },
+      {
+        "name": "topology_ceiling_including_parent_allows_parent",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "parent"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "parent"
+            ]
+          }
+        ],
+        "capability": "team.message",
+        "scope": "parent",
+        "expected_allowed": true
+      },
+      {
+        "name": "topology_ceiling_unscoped_allows_contact",
+        "member": "child",
+        "member_origin": "generated",
+        "parent_member_id": "parent",
+        "member_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "parent"
+            ]
+          }
+        ],
+        "ceiling": [
+          {
+            "capability": "team.message"
+          }
+        ],
+        "capability": "team.message",
+        "scope": "contact",
+        "expected_allowed": true
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

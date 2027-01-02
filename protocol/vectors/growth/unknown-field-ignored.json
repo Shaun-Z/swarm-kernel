@@ -1,0 +1,152 @@
+{
+  "id": "growth-unknown-field-ignored",
+  "spec_section": "15.15",
+  "applies_to": "client",
+  "description": "A later 0.4 kernel adds fields to a result, to an object inside it and to the data of an error. The client reads the rest as if they were not there and keeps the connection.",
+  "input": {
+    "role": "operator",
+    "capabilities": [
+      "ext.paseo"
+    ],
+    "requests": [
+      {
+        "id": 3,
+        "method": "message.get",
+        "params": {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 7
+          }
+        }
+      },
+      {
+        "id": 4,
+        "method": "message.get",
+        "params": {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 8
+          }
+        }
+      },
+      {
+        "id": 5,
+        "method": "swarm.list",
+        "params": {}
+      }
+    ],
+    "frames": [
+      {
+        "id": 3,
+        "result": {
+          "message": {
+            "message_id": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+              "origin_seq": 7
+            },
+            "from_member_id": "alice",
+            "to_member_id": "bob",
+            "thread_id": "t",
+            "summary": "s",
+            "body": "b",
+            "admitted_at_ms": 1700000000000,
+            "delivery": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "state": "handed_off",
+              "outcome_unknown": false,
+              "expires_at_ms": 1700001800000,
+              "later_field": {
+                "of": [
+                  "a",
+                  1,
+                  null
+                ]
+              }
+            },
+            "sender_auth": "driver",
+            "later_field": {
+              "of": [
+                "a",
+                1,
+                null
+              ]
+            }
+          },
+          "later_field": {
+            "of": [
+              "a",
+              1,
+              null
+            ]
+          }
+        }
+      },
+      {
+        "id": 4,
+        "error": {
+          "code": "not_found",
+          "message": "no such message"
+        }
+      },
+      {
+        "id": 5,
+        "error": {
+          "code": "busy",
+          "message": "try again",
+          "data": {
+            "retry_after_ms": 100,
+            "later_field": {
+              "of": [
+                "a",
+                1,
+                null
+              ]
+            }
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "connection_open": true,
+    "read_as": [
+      {
+        "id": 3,
+        "result": {
+          "message": {
+            "message_id": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+              "origin_seq": 7
+            },
+            "from_member_id": "alice",
+            "to_member_id": "bob",
+            "thread_id": "t",
+            "summary": "s",
+            "body": "b",
+            "admitted_at_ms": 1700000000000,
+            "delivery": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "state": "handed_off",
+              "outcome_unknown": false,
+              "expires_at_ms": 1700001800000
+            },
+            "sender_auth": "driver"
+          }
+        }
+      },
+      {
+        "id": 4,
+        "error_code": "not_found"
+      },
+      {
+        "id": 5,
+        "error_code": "busy",
+        "retry_after_ms": 100
+      }
+    ]
+  }
+}

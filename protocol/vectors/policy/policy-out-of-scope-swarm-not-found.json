@@ -20,7 +20,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "ag-1"
+            "handle": "ag-1"
           },
           "operation_id": "oos-1"
         }

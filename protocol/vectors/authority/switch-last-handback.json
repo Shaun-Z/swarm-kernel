@@ -6,8 +6,11 @@
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
+        "contact_members": [
+          "lead"
+        ],
         "roles": [
           {
             "role_id": "orchestrator",
@@ -18,6 +21,9 @@
               {
                 "capability": "team.message",
                 "scope": "*"
+              },
+              {
+                "capability": "swarm.terminate"
               }
             ]
           },
@@ -35,21 +41,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -59,7 +65,7 @@
           "auto_approve": true,
           "max_generated_members": 6,
           "max_depth": 2,
-          "allowed_providers": [
+          "allowed_pools": [
             "codex"
           ]
         }
@@ -77,6 +83,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver_a": {
@@ -88,7 +97,8 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "capabilities": [
             "ack",
-            "lifecycle"
+            "lifecycle",
+            "ext.paseo"
           ]
         }
       },
@@ -119,11 +129,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-out",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-out",
@@ -131,9 +141,6 @@
               "native_mode": "off",
               "expected_mode_revision": 1,
               "expected_policy_revision": 1,
-              "expected_lineage_revision": 0,
-              "expected_placement_revision": 0,
-              "expected_driver_epoch": 0,
               "drain_timeout_ms": 60000,
               "host": {
                 "control_revision": 7,
@@ -149,11 +156,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-back",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-back",
@@ -180,7 +187,7 @@
               },
               "import": [],
               "parentless_generated": [],
-              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "resulting_policy_digest": "sha256:a5750f47cf043da45d6450d2c86c216868d1568d13672f5bd8ca382bb14ab3ff",
               "confirmed_differences": [],
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS"
@@ -195,7 +202,7 @@
       {
         "name": "kernel_at_first",
         "caller": "operator",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -203,7 +210,7 @@
       {
         "name": "out",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-out",
@@ -211,9 +218,6 @@
           "native_mode": "off",
           "expected_mode_revision": 1,
           "expected_policy_revision": 1,
-          "expected_lineage_revision": 0,
-          "expected_placement_revision": 0,
-          "expected_driver_epoch": 0,
           "drain_timeout_ms": 60000,
           "host": {
             "control_revision": 7,
@@ -228,7 +232,7 @@
       {
         "name": "draining",
         "caller": "operator",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -236,7 +240,7 @@
       {
         "name": "out_commit",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-out-2",
           "use_results": {
@@ -247,7 +251,7 @@
       {
         "name": "online",
         "caller": "operator",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -255,7 +259,7 @@
       {
         "name": "online_driver",
         "caller": "driver_a",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -273,7 +277,7 @@
       {
         "name": "online_consumed",
         "caller": "operator",
-        "method": "swarm.handback.consume",
+        "method": "paseo.swarm.handback.consume",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "consumer_operation_id": "op-plugin-1",
@@ -286,7 +290,7 @@
       {
         "name": "after_consume",
         "caller": "operator",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -294,7 +298,7 @@
       {
         "name": "back",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-back",
@@ -321,7 +325,7 @@
           },
           "import": [],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+          "resulting_policy_digest": "sha256:a5750f47cf043da45d6450d2c86c216868d1568d13672f5bd8ca382bb14ab3ff",
           "confirmed_differences": [],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
@@ -332,7 +336,7 @@
       {
         "name": "fencing",
         "caller": "operator",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -340,7 +344,7 @@
       {
         "name": "back_commit",
         "caller": "operator",
-        "method": "swarm.mode.commit",
+        "method": "paseo.swarm.mode.commit",
         "params": {
           "operation_id": "op-back-2",
           "use_results": {
@@ -351,7 +355,7 @@
       {
         "name": "kernel_again",
         "caller": "operator",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -375,7 +379,7 @@
       {
         "name": "offline",
         "caller": "operator",
-        "method": "swarm.mode.get",
+        "method": "paseo.swarm.mode.get",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -393,7 +397,7 @@
       {
         "name": "offline_consumed",
         "caller": "operator",
-        "method": "swarm.handback.consume",
+        "method": "paseo.swarm.handback.consume",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "consumer_operation_id": "op-plugin-2",

@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 swarm-kernel-core.workspace = true
 swarm-kernel-proto.workspace = true
+
+# The listener is Unix-only so far (`src/lib.rs`).
+[target.'cfg(unix)'.dependencies]
 swarm-kernel-server.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "sync", "time", "io-util", "macros"] }
 

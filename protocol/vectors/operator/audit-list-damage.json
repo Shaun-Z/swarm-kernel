@@ -1,0 +1,422 @@
+{
+  "id": "operator-audit-list-damage",
+  "spec_section": "7.1, 15.11",
+  "applies_to": "kernel",
+  "description": "An event of which a field has lost its form is shown without that field, which `damaged` names, and never with what is stored there: it could be anything, also a token. Everything else of it is there, and the events around it too. One that does not say whose it is, is in no list. `detail` ends after 2,048 bytes at the boundary of a character. The read changes nothing, and it is served while the Swarm is stopped for its damage.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 2,
+        "roles": [
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "alice",
+            "role_id": "worker"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker"
+          }
+        ],
+        "concurrency": {
+          "pools": {},
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        },
+        "swarm_1123456789ABCDEFGHJKMNPQRS": {
+          "unreadable": true
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "outsider": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "lifecycle"
+          ]
+        },
+        "foreign": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "lifecycle"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "audit": [
+        {
+          "at_ms": 1699999991000,
+          "kind": "message.admitted",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 0",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1699999991001,
+          "kind": "delivery.deadline",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 1",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1699999991002,
+          "kind": "credential.issued",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 2",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1699999991003,
+          "kind": "session.bound",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 3",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1699999991004,
+          "kind": "driver.attached",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 4",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1699999991005,
+          "kind": "swarm.adopted",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 5",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1699999999900,
+          "kind": "policy.committed",
+          "actor": "op_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "ä",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "repeat": 1500
+        },
+        {
+          "at_ms": 1699999999910,
+          "kind": "swarm.created",
+          "actor": "op_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "a\u001b[31m‮\n\"b",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1699999999920,
+          "kind": "swarm.created",
+          "actor": "op_1123456789ABCDEFGHJKMNPQRS",
+          "detail": "of B",
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "d1",
+        "damage": {
+          "event": "message.admitted",
+          "field": "at_ms",
+          "value": -1
+        }
+      },
+      {
+        "name": "d2",
+        "damage": {
+          "event": "delivery.deadline",
+          "field": "actor",
+          "value": "S3cretS3cretS3cretS3cretS3cretS3cretS3cret0"
+        }
+      },
+      {
+        "name": "d3",
+        "damage": {
+          "event": "credential.issued",
+          "field": "delivery_id",
+          "value": "S3cretS3cretS3cretS3cretS3cretS3cretS3cret0"
+        }
+      },
+      {
+        "name": "d4",
+        "damage": {
+          "event": "session.bound",
+          "field": "kind",
+          "value": "S3cretS3cretS3cretS3cretS3cretS3cretS3cret0 "
+        }
+      },
+      {
+        "name": "d5",
+        "damage": {
+          "event": "driver.attached",
+          "field": "swarm_id",
+          "value": "S3cretS3cretS3cretS3cretS3cretS3cretS3cret0"
+        }
+      },
+      {
+        "name": "list",
+        "caller": "operator",
+        "method": "audit.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "again",
+        "caller": "operator",
+        "method": "audit.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 3
+        }
+      },
+      {
+        "name": "rest",
+        "caller": "operator",
+        "method": "audit.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 3,
+          "use_cursor_from": "again"
+        }
+      },
+      {
+        "name": "status",
+        "caller": "outsider",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "marked",
+        "caller": "outsider",
+        "method": "audit.list",
+        "params": {
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "marked-credentials",
+        "caller": "outsider",
+        "method": "credential.list",
+        "params": {
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "still",
+        "caller": "outsider",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "sound",
+        "caller": "operator",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "list",
+        "writes_nothing": true,
+        "events": [],
+        "result": {
+          "as_of_ms": 1700000000000,
+          "entries": [
+            {
+              "at_ms": 1699999999910,
+              "kind": "swarm.created",
+              "actor": "op_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "a\u001b[31m‮\n\"b"
+            },
+            {
+              "at_ms": 1699999999900,
+              "kind": "policy.committed",
+              "actor": "op_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "ääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääää",
+              "detail_truncated": true
+            },
+            {
+              "at_ms": 1699999991005,
+              "kind": "swarm.adopted",
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 5",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS"
+            },
+            {
+              "at_ms": 1699999991003,
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 3",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "damaged": [
+                "kind"
+              ]
+            },
+            {
+              "at_ms": 1699999991002,
+              "kind": "credential.issued",
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 2",
+              "damaged": [
+                "delivery_id"
+              ]
+            },
+            {
+              "at_ms": 1699999991001,
+              "kind": "delivery.deadline",
+              "detail": "number 1",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "damaged": [
+                "actor"
+              ]
+            },
+            {
+              "kind": "message.admitted",
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 0",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "damaged": [
+                "at_ms"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "name": "again",
+        "result_has": [
+          "next_cursor",
+          "entries.2"
+        ],
+        "result_absent": [
+          "entries.3"
+        ]
+      },
+      {
+        "name": "rest",
+        "result_has": [
+          "next_cursor"
+        ],
+        "result_fields": {
+          "entries.0.damaged": [
+            "kind"
+          ],
+          "entries.2.damaged": [
+            "actor"
+          ]
+        }
+      },
+      {
+        "name": "status",
+        "error_code": "corrupt_store"
+      },
+      {
+        "name": "marked",
+        "writes_nothing": true,
+        "result_fields": {
+          "entries": [
+            {
+              "at_ms": 1699999999920,
+              "kind": "swarm.created",
+              "actor": "op_1123456789ABCDEFGHJKMNPQRS",
+              "detail": "of B"
+            }
+          ]
+        }
+      },
+      {
+        "name": "marked-credentials",
+        "writes_nothing": true,
+        "result": {
+          "as_of_ms": 1700000000000,
+          "credentials": []
+        }
+      },
+      {
+        "name": "still",
+        "error_code": "corrupt_store"
+      },
+      {
+        "name": "sound",
+        "result_has": [
+          "members"
+        ]
+      }
+    ]
+  }
+}

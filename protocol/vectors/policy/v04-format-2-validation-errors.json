@@ -1,0 +1,570 @@
+{
+  "id": "policy-v04-format-2-validation-errors",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 policy format 2 validation \u2014 invalid pool ids/caps/count, malformed or unknown grant capabilities (including extension namespace/name regex and length), shell with scope, orchestrator not a member, empty members, duplicate member/role ids are invalid_params and leave the policy unchanged. format 1 is accepted for coexistence in the H1-1 dev build; its wire refusal vector comes with H1-7. [ATK-005, ATK-050]",
+  "input": {
+    "fixture": {
+      "policy": null,
+      "policy_revision": 0,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "cases": [
+      {
+        "name": "missing_format",
+        "policy": {
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "format_3",
+        "policy": {
+          "format": 3,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "invalid_pool_id",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "BadPool": 1
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "cap_zero",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 0
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "cap_1025",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 1025
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "too_many_pools",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p0": 1,
+              "p1": 1,
+              "p2": 1,
+              "p3": 1,
+              "p4": 1,
+              "p5": 1,
+              "p6": 1,
+              "p7": 1,
+              "p8": 1,
+              "p9": 1,
+              "p10": 1,
+              "p11": 1,
+              "p12": 1,
+              "p13": 1,
+              "p14": 1,
+              "p15": 1,
+              "p16": 1,
+              "p17": 1,
+              "p18": 1,
+              "p19": 1,
+              "p20": 1,
+              "p21": 1,
+              "p22": 1,
+              "p23": 1,
+              "p24": 1,
+              "p25": 1,
+              "p26": 1,
+              "p27": 1,
+              "p28": 1,
+              "p29": 1,
+              "p30": 1,
+              "p31": 1,
+              "p32": 1,
+              "p33": 1,
+              "p34": 1,
+              "p35": 1,
+              "p36": 1,
+              "p37": 1,
+              "p38": 1,
+              "p39": 1,
+              "p40": 1,
+              "p41": 1,
+              "p42": 1,
+              "p43": 1,
+              "p44": 1,
+              "p45": 1,
+              "p46": 1,
+              "p47": 1,
+              "p48": 1,
+              "p49": 1,
+              "p50": 1,
+              "p51": 1,
+              "p52": 1,
+              "p53": 1,
+              "p54": 1,
+              "p55": 1,
+              "p56": 1,
+              "p57": 1,
+              "p58": 1,
+              "p59": 1,
+              "p60": 1,
+              "p61": 1,
+              "p62": 1,
+              "p63": 1,
+              "p64": 1
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "extension_no_colon",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "paseo_read"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "extension_upper_ns",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "Paseo:read"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "extension_name_digit",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "paseo:1read"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "extension_name_too_long",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "paseo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "unknown_core_capability",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "model_guide.read"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "shell_with_scope",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "shell",
+                  "scope": [
+                    "x"
+                  ]
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "orchestrator_not_member",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          },
+          "orchestrator_member_id": "ghost"
+        }
+      },
+      {
+        "name": "empty_members",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "duplicate_member",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "duplicate_role",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker"
+            },
+            {
+              "role_id": "worker"
+            }
+          ],
+          "members": [
+            {
+              "member_id": "alice",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {
+              "p1": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_error_code": "invalid_params",
+    "policy_unchanged": true
+  }
+}

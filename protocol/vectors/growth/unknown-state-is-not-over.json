@@ -1,0 +1,58 @@
+{
+  "id": "growth-unknown-state-is-not-over",
+  "spec_section": "15.15",
+  "applies_to": "client",
+  "description": "A delivery has a state that the client does not know. The client takes it as x-unknown of delivery_state says: not known to be over, and it may have been delivered. It does not send the message again and does not show it as failed.",
+  "input": {
+    "role": "operator",
+    "capabilities": [
+      "ext.paseo"
+    ],
+    "requests": [
+      {
+        "id": 3,
+        "method": "message.get",
+        "params": {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 7
+          }
+        }
+      }
+    ],
+    "frames": [
+      {
+        "id": 3,
+        "result": {
+          "message": {
+            "message_id": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+              "origin_seq": 7
+            },
+            "from_member_id": "alice",
+            "to_member_id": "bob",
+            "thread_id": "t",
+            "summary": "s",
+            "body": "b",
+            "admitted_at_ms": 1700000000000,
+            "delivery": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "state": "later_value",
+              "outcome_unknown": false,
+              "expires_at_ms": 1700001800000
+            },
+            "sender_auth": "driver"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "connection_open": true,
+    "delivery_over": false,
+    "may_have_been_delivered": true,
+    "sends_again": false
+  }
+}

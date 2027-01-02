@@ -1,6 +1,6 @@
 # P2-5 held-directory probe
 
-Phase 2 supports shadow mode on Linux. This disposable Node probe checks whether macOS `/dev/fd/<fd>/<entry>` can provide the same held-directory behavior as Linux `/proc/self/fd/<fd>/<entry>`. [ADR 261208-034153 §2b](../../.forge/adr/261208-034153-kernel-migration-roadmap.md)
+Phase 2 supports shadow mode on Linux. This disposable Node probe checks whether macOS `/dev/fd/<fd>/<entry>` can provide the same held-directory behavior as Linux `/proc/self/fd/<fd>/<entry>`. [ADR 261208-034153 §2b](https://github.com/Shaun-Z/paseo-agent-swarm/blob/main/.forge/adr/261208-034153-kernel-migration-roadmap.md)
 
 Run `node .github/probes/held-directory.mjs` from the repository root. The probe checks child open, stat, exclusive create, rename, hard link, unlink and mkdir before and after replacing the original directory path with a symlink to a decoy. It checks the identity or effect of each operation against the held directory and verifies that the decoy remains unchanged. Unsupported operations fail the probe with the operation and error code.
 

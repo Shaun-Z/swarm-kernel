@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:swarm-kernel:0.3:availability",
-  "title": "Swarm Kernel Protocol 0.3 — member availability (SPEC §14.15).",
-  "description": "Every method needs the capability `availability` (SPEC §14.1). Times are durations on the kernel's clock. No object carries a provider text. Every object denies unknown members. `x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14.15 is normative.",
+  "$id": "urn:swarm-kernel:0.4:availability",
+  "title": "Swarm Kernel Protocol 0.4 — member availability (SPEC §14.15).",
+  "description": "Every method needs the capability `availability` (SPEC §5). Times are durations on the kernel's clock. No object carries a provider text. Every object denies unknown members. `x-methods` lists the roles that may call each method; SPEC §14.15 is normative.",
   "$defs": {
     "report_id": {
       "description": "The Driver's ID of one report, opaque to the kernel.",
@@ -14,7 +14,8 @@
         "available",
         "unavailable",
         "probing"
-      ]
+      ],
+      "x-unknown": "As `unavailable`: give no new work."
     },
     "outage_reason": {
       "description": "Recorded and returned. No kernel rule depends on it.",
@@ -26,7 +27,8 @@
         "signed_out",
         "runtime_lost",
         "unknown"
-      ]
+      ],
+      "x-unknown": "Show it and decide nothing by it."
     },
     "retry_after_ms": {
       "description": "At most 7 days, counted from the kernel's commit of the report.",
@@ -40,10 +42,10 @@
           "type": "object",
           "properties": {
             "swarm_id": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
             },
             "session": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
             },
             "report_id": {
               "$ref": "#/$defs/report_id"
@@ -64,10 +66,10 @@
           "type": "object",
           "properties": {
             "swarm_id": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
             },
             "session": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
             },
             "report_id": {
               "$ref": "#/$defs/report_id"
@@ -111,7 +113,13 @@
       "additionalProperties": false
     },
     "member_availability": {
-      "description": "`availability` of a `swarm.status` member row. Durations at `as_of.read_at_ms`.",
+      "description": "`availability` of a `swarm.status` member row. Durations at `as_of.read_at_ms`. A shape of its own for each state, and a state that a client does not know has the meaning of `availability_state`.",
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/availability_state"
+        }
+      },
       "oneOf": [
         {
           "type": "object",
@@ -124,7 +132,7 @@
             },
             "for_ms": {
               "description": "The time since the member went out.",
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
             },
             "retry_after_ms": {
               "description": "The rest of the wait. Absent when the report gave no time.",
@@ -132,7 +140,7 @@
             },
             "held": {
               "description": "The `queued` deliveries to the member.",
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
             }
           },
           "required": [
@@ -154,11 +162,11 @@
             },
             "for_ms": {
               "description": "The time since the member went out.",
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
             },
             "held": {
               "description": "The `queued` deliveries to the member.",
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
             }
           },
           "required": [
@@ -172,7 +180,13 @@
       ]
     },
     "recipient_availability": {
-      "description": "`recipient_availability` of a `message.send` result. It names no reason.",
+      "description": "`recipient_availability` of a `message.send` result. It names no reason. A shape of its own for each state, and a state that a client does not know has the meaning of `availability_state`.",
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/availability_state"
+        }
+      },
       "oneOf": [
         {
           "type": "object",
@@ -208,13 +222,13 @@
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [
@@ -240,13 +254,11 @@
   },
   "x-methods": {
     "driver.availability": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "member.release": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]

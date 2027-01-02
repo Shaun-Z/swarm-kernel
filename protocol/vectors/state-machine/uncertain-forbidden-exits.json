@@ -2,7 +2,7 @@
   "id": "state-machine-uncertain-forbidden-exits",
   "spec_section": "7.1, 8",
   "applies_to": "kernel",
-  "description": "Rejects every forbidden exit from uncertain: missing/false accept_duplicate (conflict per SPEC §7.1:285), non-operator delivery.resolve (forbidden), reconcile(not_attempted) stays uncertain (SPEC §7.1:276), stale-epoch or wrong-driver driver.report, deadline expiry, and all 5 illegal targets -> {admitted,dispatching,uncertain,expired,consumed}. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-008, ATK-016]",
+  "description": "Rejects every forbidden exit from uncertain: missing/false accept_duplicate (conflict per SPEC §7.1:285), non-operator delivery.resolve (forbidden), reconcile(not_attempted) stays uncertain (SPEC §7.1:276), stale-epoch or wrong-driver driver.report, deadline expiry, and all 4 illegal targets -> {dispatching,uncertain,expired,consumed}. Only the recipient's message.ack leads to consumed (SPEC §15.9), and this vector does not cover it. Nor does it cover the two ways to expired: --leaked (SPEC §12.2) and the deadline of a stranded delivery (SPEC §15.9). [V1-SEC-10, V1-SEC-11, ATK-006, ATK-008, ATK-016]",
   "input": {
     "cases": [
       {
@@ -150,11 +150,6 @@
         "operation": {
           "op": "deadline_elapsed"
         }
-      },
-      {
-        "name": "uncertain_to_admitted",
-        "from": "uncertain",
-        "to": "admitted"
       },
       {
         "name": "uncertain_to_dispatching",

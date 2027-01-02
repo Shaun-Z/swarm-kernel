@@ -93,6 +93,11 @@ random_id!(KernelInstanceId, "inst_");
 random_id!(OperatorId, "op_");
 random_id!(DriverId, "drv_");
 random_id!(
+    /// A session credential (SPEC §15.3), the `session` principal.
+    CredentialId,
+    "cred_"
+);
+random_id!(
     /// A shadow observer principal (SPEC §13.2), created under an operator.
     ObserverId,
     "obs_"
@@ -184,9 +189,10 @@ name_id!(RoleId, is_valid_name);
 name_id!(TeamId, is_valid_name);
 name_id!(ThreadId, is_valid_name);
 name_id!(
-    /// `^[a-z][a-z0-9_-]{0,63}$`, as the plugin's concurrency policy keys.
-    ProviderId,
-    is_valid_provider
+    /// `^[a-z][a-z0-9_-]{0,63}$`: a concurrency pool (SPEC §15.6). The kernel does not
+    /// know whether a pool stands for a harness, an account or a model.
+    PoolId,
+    is_valid_pool
 );
 name_id!(
     /// 1–128 printable ASCII characters (0x20–0x7E), scoped to (swarm, sender member).
@@ -208,7 +214,57 @@ name_id!(
     is_valid_key
 );
 
-fn is_valid_provider(text: &str) -> bool {
+name_id!(
+    /// A `binding_kind` (SPEC §15.4): 1–64 bytes of
+    /// `^[a-z][a-z0-9]*(-[a-z0-9]+)*(\.[a-z][a-z0-9]*(-[a-z0-9]+)*)*$`. The kernel
+    /// compares kinds byte for byte and never interprets them. `none` is valid here
+    /// and marks a pull-only session; whether a context accepts it is the caller's rule.
+    BindingKind,
+    is_valid_binding_kind
+);
+name_id!(
+    /// A native session handle (SPEC §15.4): 1–256 printable ASCII bytes
+    /// (0x21–0x7E), opaque.
+    Handle,
+    is_valid_handle
+);
+
+impl BindingKind {
+    /// The reserved kind of a pull-only session (SPEC §15.4).
+    pub const NONE: &'static str = "none";
+
+    pub fn none() -> Self {
+        Self(Self::NONE.to_owned())
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.0 == Self::NONE
+    }
+}
+
+/// One dot-separated part of a binding kind: `[a-z][a-z0-9]*(-[a-z0-9]+)*`.
+fn is_valid_kind_part(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    let Some(first) = bytes.first() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && !part.ends_with('-')
+        && !part.contains("--")
+}
+
+fn is_valid_binding_kind(text: &str) -> bool {
+    (1..=64).contains(&text.len()) && text.split('.').all(is_valid_kind_part)
+}
+
+fn is_valid_handle(text: &str) -> bool {
+    (1..=256).contains(&text.len()) && text.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn is_valid_pool(text: &str) -> bool {
     let bytes = text.as_bytes();
     match bytes.split_first() {
         Some((first, rest)) => {
@@ -324,9 +380,9 @@ mod tests {
 
     #[test]
     fn providers_and_keys() {
-        assert!(ProviderId::parse("claude").is_ok());
-        assert!(ProviderId::parse("Claude").is_err());
-        assert!(ProviderId::parse("1x").is_err());
+        assert!(PoolId::parse("claude").is_ok());
+        assert!(PoolId::parse("Claude").is_err());
+        assert!(PoolId::parse("1x").is_err());
         assert!(IdempotencyKey::parse("a b~").is_ok());
         assert!(IdempotencyKey::parse("").is_err());
         assert!(IdempotencyKey::parse("a\tb").is_err());
@@ -341,5 +397,51 @@ mod tests {
         let last = Seq::new(MAX_SAFE_INTEGER).unwrap();
         assert_eq!(last.next(), None);
         assert_eq!(Seq::FIRST.next().map(Seq::get), Some(2));
+    }
+
+    #[test]
+    fn binding_kinds_follow_the_pattern() {
+        for good in [
+            "paseo",
+            "claude-code",
+            "codex-app-server",
+            "pi-rpc",
+            "none",
+            "com.example.agent",
+            "a1.b2-c3",
+            &"a".repeat(64),
+        ] {
+            assert!(BindingKind::parse(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "Paseo",
+            "1abc",
+            "-abc",
+            "abc-",
+            "a--b",
+            "a.",
+            ".a",
+            "a..b",
+            "a.-b",
+            "a.1b",
+            "a_b",
+            "a b",
+            &"a".repeat(65),
+        ] {
+            assert!(BindingKind::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(BindingKind::none().is_none());
+        assert!(!BindingKind::parse("acme.chat").unwrap().is_none());
+    }
+
+    #[test]
+    fn handles_are_printable_ascii_up_to_256_bytes() {
+        assert!(Handle::parse("agent-1/x:y").is_ok());
+        assert!(Handle::parse(&"h".repeat(256)).is_ok());
+        for bad in ["", " ", "a b", "tab\t", "\u{7f}", "é"] {
+            assert!(Handle::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Handle::parse(&"h".repeat(257)).is_err());
     }
 }

@@ -1,0 +1,24 @@
+[package]
+name = "swarm-kernel-client"
+description = "A client of the kernel for agents: discovery, handshake, session calls and the MCP server over stdio (SPEC §5, §11, §15). Knows neither the store nor the server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+swarm-kernel-core.workspace = true
+swarm-kernel-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# `net` for a connect with a time limit, `fs` for an open that follows no link and never blocks.
+rustix = { workspace = true, features = ["fs", "net"] }
+
+[lints]
+workspace = true

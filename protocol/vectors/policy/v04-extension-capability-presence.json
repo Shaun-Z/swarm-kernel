@@ -1,0 +1,680 @@
+{
+  "id": "policy-v04-extension-capability-presence",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 \u2014 extension capabilities <ns>:<name> are checked by exact presence only: exact scope string match, no prefix/substring/namespace confusion; omitted/default grants never imply an extension capability; grants: [] denies all; unscoped extension grant matches any requested scope string. Old core names paseo.read/model_guide.read are invalid_params. R2 item 8: capability-only check promise is presence only. [ATK-050, ATK-046]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 2,
+        "roles": [
+          {
+            "role_id": "default_role"
+          },
+          {
+            "role_id": "core_explicit",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "shell"
+              },
+              {
+                "capability": "web.search"
+              },
+              {
+                "capability": "web.fetch"
+              },
+              {
+                "capability": "files.read"
+              },
+              {
+                "capability": "files.write"
+              }
+            ]
+          },
+          {
+            "role_id": "ext_unscoped",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "paseo:read"
+              }
+            ]
+          },
+          {
+            "role_id": "ext_scoped",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "paseo:read",
+                "scope": [
+                  "list_models",
+                  "list_providers"
+                ]
+              }
+            ]
+          },
+          {
+            "role_id": "ext_other",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "acme:read",
+                "scope": [
+                  "x"
+                ]
+              }
+            ]
+          },
+          {
+            "role_id": "empty",
+            "grants": []
+          }
+        ],
+        "members": [
+          {
+            "member_id": "m_default",
+            "role_id": "default_role"
+          },
+          {
+            "member_id": "m_core",
+            "role_id": "core_explicit"
+          },
+          {
+            "member_id": "m_un",
+            "role_id": "ext_unscoped"
+          },
+          {
+            "member_id": "m_scoped",
+            "role_id": "ext_scoped"
+          },
+          {
+            "member_id": "m_other",
+            "role_id": "ext_other"
+          },
+          {
+            "member_id": "m_empty",
+            "role_id": "empty"
+          }
+        ],
+        "concurrency": {
+          "pools": {},
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "member_id": "m_default",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "m_core",
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "m_un",
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "m_scoped",
+          "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "m_other",
+          "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "m_empty",
+          "session_id": "sess_5123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      }
+    },
+    "steps": [
+      {
+        "name": "attach",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-attach"
+        }
+      },
+      {
+        "name": "unscoped_grant_any_scope",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check",
+          "scope": "list_models"
+        }
+      },
+      {
+        "name": "scoped_grant_no_scope_allowed",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "scoped_grant_exact_list_models",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check",
+          "scope": "list_models"
+        }
+      },
+      {
+        "name": "scoped_grant_exact_list_providers",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check",
+          "scope": "list_providers"
+        }
+      },
+      {
+        "name": "scoped_grant_prefix_not_match",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check",
+          "scope": "list"
+        }
+      },
+      {
+        "name": "scoped_grant_extended_not_match",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check",
+          "scope": "list_models_extra"
+        }
+      },
+      {
+        "name": "capability_suffix_not_match",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read.x",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "namespace_suffix_not_match",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseox:read",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "capability_swarm_propose_not_granted",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:swarm.propose",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "other_namespace_not_granted",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "acme:read",
+          "purpose": "check",
+          "scope": "x"
+        }
+      },
+      {
+        "name": "other_namespace_exact_allowed",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "acme:read",
+          "purpose": "check",
+          "scope": "x"
+        }
+      },
+      {
+        "name": "other_namespace_paseo_not_granted",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "default_omitted_never_extension",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "core_explicit_never_extension",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "empty_grants_denies_message",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_5123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "team.message",
+          "purpose": "check",
+          "scope": "m_other"
+        }
+      },
+      {
+        "name": "default_omitted_allows_shell",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "shell",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "default_omitted_denies_spawn",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "swarm.spawn",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "default_omitted_denies_terminate",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "swarm.terminate",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "core_explicit_message_allowed",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "team.message",
+          "purpose": "check",
+          "scope": "m_other"
+        }
+      },
+      {
+        "name": "unscoped_extension_matches_any_scope_string",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check",
+          "scope": "another_string"
+        }
+      },
+      {
+        "name": "old_paseo_read_invalid",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo.read",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "old_guide_capability_invalid",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "model_guide.read",
+          "purpose": "check"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "unscoped_grant_any_scope",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "scoped_grant_no_scope_allowed",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "scoped_grant_exact_list_models",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "scoped_grant_exact_list_providers",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "scoped_grant_prefix_not_match",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "scoped_grant_extended_not_match",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "capability_suffix_not_match",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "namespace_suffix_not_match",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "capability_swarm_propose_not_granted",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "other_namespace_not_granted",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "other_namespace_exact_allowed",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "other_namespace_paseo_not_granted",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "default_omitted_never_extension",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "core_explicit_never_extension",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "empty_grants_denies_message",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "default_omitted_allows_shell",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "default_omitted_denies_spawn",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "default_omitted_denies_terminate",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "core_explicit_message_allowed",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "unscoped_extension_matches_any_scope_string",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "old_paseo_read_invalid",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "old_guide_capability_invalid",
+        "error_code": "invalid_params"
+      }
+    ]
+  }
+}

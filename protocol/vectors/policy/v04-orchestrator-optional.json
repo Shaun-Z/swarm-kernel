@@ -1,0 +1,223 @@
+{
+  "id": "policy-v04-orchestrator-optional",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 \u2014 policy format 2 accepts an absent orchestrator_member_id and, when present, a member id recorded for display only; both commit successfully on a kernel-authority Swarm (gated policy.commit with fixture token+passphrase grants and the required empty plan). [ATK-050]",
+  "input": {
+    "fixture": {
+      "policy": null,
+      "policy_revision": 0,
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "passphrases": [
+        "operator"
+      ],
+      "grants": [
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "policy.commit",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "commit-1",
+          "request": {
+            "method": "policy.commit",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "expected_revision": 0,
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "policy": {
+                "format": 2,
+                "roles": [
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "alice",
+                    "role_id": "worker"
+                  }
+                ],
+                "concurrency": {
+                  "pools": {
+                    "p1": 2
+                  },
+                  "expiry_minutes": 30
+                }
+              },
+              "operation_id": "commit-1",
+              "plan": []
+            }
+          }
+        },
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "policy.commit",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "commit-2",
+          "request": {
+            "method": "policy.commit",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "expected_revision": 1,
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "policy": {
+                "format": 2,
+                "roles": [
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "alice",
+                    "role_id": "worker"
+                  }
+                ],
+                "concurrency": {
+                  "pools": {
+                    "p1": 2
+                  },
+                  "expiry_minutes": 30
+                },
+                "orchestrator_member_id": "alice"
+              },
+              "operation_id": "commit-2",
+              "plan": []
+            }
+          }
+        }
+      ],
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "steps": [
+      {
+        "name": "commit_without_orchestrator",
+        "caller_role": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 0,
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "policy": {
+            "format": 2,
+            "roles": [
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "alice",
+                "role_id": "worker"
+              }
+            ],
+            "concurrency": {
+              "pools": {
+                "p1": 2
+              },
+              "expiry_minutes": 30
+            }
+          },
+          "operation_id": "commit-1",
+          "plan": []
+        }
+      },
+      {
+        "name": "commit_with_orchestrator",
+        "caller_role": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "policy": {
+            "format": 2,
+            "roles": [
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "alice",
+                "role_id": "worker"
+              }
+            ],
+            "concurrency": {
+              "pools": {
+                "p1": 2
+              },
+              "expiry_minutes": 30
+            },
+            "orchestrator_member_id": "alice"
+          },
+          "operation_id": "commit-2",
+          "plan": []
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "commit_without_orchestrator",
+        "result_fields": {
+          "revision": 1
+        }
+      },
+      {
+        "name": "commit_with_orchestrator",
+        "result_fields": {
+          "revision": 2
+        }
+      }
+    ]
+  }
+}

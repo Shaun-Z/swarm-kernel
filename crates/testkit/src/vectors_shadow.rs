@@ -10,19 +10,18 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
-use swarm_kernel_core::ids::{ObserverId, OperatorId, WindowId};
-use swarm_kernel_core::shadow::{
+use swarm_kernel_core::ext_paseo::shadow::{
     AggregateKey, CaptureRow, GapRow, ShadowBatch, WindowRecord, WindowScope, WindowState,
 };
+use swarm_kernel_core::ids::{ObserverId, OperatorId, WindowId};
 use swarm_kernel_core::traits::{Clock, OperationKey, OperationRecord, PrincipalRef, WallMs};
-use swarm_kernel_proto::handshake::Version;
+use swarm_kernel_server::comparison::compare::COMPARATOR_VERSION;
 use swarm_kernel_server::conn::{Connection, Step};
-use swarm_kernel_server::shadow::compare::COMPARATOR_VERSION;
 
 use crate::backend::FixtureStore;
 use crate::fakes::SeededRandom;
 use crate::harness::{Harness, NoTokens, Response, parse};
-use crate::vectors::{R, Vector};
+use crate::vectors::{R, Vector, only};
 
 /// `Ok(None)`: executed and passed. `Ok(Some(reason))`: everything executable passed,
 /// but a part needs a layer this adapter does not drive, so the vector is deferred.
@@ -35,7 +34,6 @@ const QUEUE_SHARE: &str = "queue-share step is transport-level (crates/transport
 pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<Out> {
     let f: fn(&Vector) -> Out = match v.id.as_str() {
         "shadow-stage-flow-table-and-interior-missing" => flow_cases::<S>,
-        "shadow-version-boundary-0-1-and-0-2" => version_cases::<S>,
         "shadow-observer-principal-and-forbidden-methods" => observer_cases::<S>,
         _ if v.input.get("steps").is_some() => steps::<S>,
         _ => return None,
@@ -61,14 +59,14 @@ fn uint(v: &Value, key: &str) -> Option<u64> {
 
 /// The provisional policy for fixtures without one: the members the vectors name.
 fn default_policy() -> Value {
-    json!({"format": 1, "orchestrator_member_id": "lead",
+    json!({"format": 2, "orchestrator_member_id": "lead",
         "roles": [{"role_id": "orchestrator"}, {"role_id": "worker"}],
         "members": [
-            {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
-            {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-            {"member_id": "bob", "role_id": "worker", "provider": "codex"},
-            {"member_id": "carol", "role_id": "worker", "provider": "codex"}],
-        "concurrency": {"per_provider": {"codex": 3}, "expiry_minutes": 30}})
+            {"member_id": "lead", "role_id": "orchestrator", "pool": "claude"},
+            {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+            {"member_id": "bob", "role_id": "worker", "pool": "codex"},
+            {"member_id": "carol", "role_id": "worker", "pool": "codex"}],
+        "concurrency": {"pools": {"codex": 3}, "expiry_minutes": 30}})
 }
 
 fn vector_fixture(v: &Vector) -> Result<&Value, String> {
@@ -187,7 +185,7 @@ fn seed_window<S: FixtureStore>(
     let op = OperationRecord {
         key: OperationKey {
             principal: PrincipalRef::Operator(operator),
-            method: "shadow.window.open",
+            method: "paseo.shadow.window.open",
             // Several seeded windows may share an open_operation_id; only the
             // window record keeps it, the operation table needs a unique key.
             operation_id: parse(&format!("seed-{}", &id[4..]))?,
@@ -457,8 +455,7 @@ fn steps<S: FixtureStore>(v: &Vector) -> Out {
         expect_response(name, method, &r, w, &mut binds, &mut diffs);
         expect_stages(&mut h, name, method, &params, &r, w, &mut diffs)?;
     }
-    // `input_notes` documents the vector; it is never an adapter assertion.
-    let checked = ["step_expectations", "input_notes"];
+    let checked = ["step_expectations"];
     let unchecked: Vec<&String> = v
         .expected
         .as_object()
@@ -587,7 +584,7 @@ fn expect_response(
         return;
     }
     match (r.ok(), w.get("result")) {
-        (Some(got), Some(want)) if method == "shadow.stages" => {
+        (Some(got), Some(want)) if method == "paseo.shadow.stages" => {
             stages_subset(name, got, want, binds, diffs);
         }
         (Some(got), Some(want)) => {
@@ -621,9 +618,9 @@ fn strings(v: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The README step assertions on stage rows: for `shadow.submit`, the stage of the
-/// submitted stage observation (the last one) looked up in `shadow.stages`; for
-/// `shadow.stages`, the filtered result itself.
+/// The README step assertions on stage rows: for `paseo.shadow.submit`, the stage of the
+/// submitted stage observation (the last one) looked up in `paseo.shadow.stages`; for
+/// `paseo.shadow.stages`, the filtered result itself.
 fn expect_stages<S: FixtureStore>(
     h: &mut Harness<S>,
     name: &str,
@@ -642,7 +639,7 @@ fn expect_stages<S: FixtureStore>(
     if !unknown.is_empty() {
         diffs.push(format!("{name}: expectations not executed: {unknown:?}"));
     }
-    if method == "shadow.stages" {
+    if method == "paseo.shadow.stages" {
         let rows: Vec<Value> = r
             .ok()
             .and_then(|x| x.get("stages")?.as_array().cloned())
@@ -691,7 +688,7 @@ fn expect_stages<S: FixtureStore>(
     let op = h.caller("operator")?;
     let stages = h.call(
         &op,
-        "shadow.stages",
+        "paseo.shadow.stages",
         &json!({"swarm_id": h.swarm.to_string(), "window_id": at(params, "window_id"),
             "limit": 200}),
     );
@@ -740,7 +737,7 @@ fn expect_stages<S: FixtureStore>(
     Ok(())
 }
 
-/// `shadow.stages` is a row subset (README): each expected row is matched by
+/// `paseo.shadow.stages` is a row subset (README): each expected row is matched by
 /// `(window_id, observation_id)` and compared exactly; other fields compare as usual.
 fn stages_subset(
     name: &str,
@@ -792,8 +789,23 @@ fn first_window(v: &Vector) -> Result<String, String> {
         .and_then(|w| text(w, "window_id").map(str::to_owned))
 }
 
+/// What a stage-flow case can expect.
+const FLOW_KEYS: [&str; 10] = [
+    "error_code",
+    "status",
+    "statuses",
+    "reason",
+    "after_ms",
+    "classification",
+    "code",
+    "missing",
+    "missing_contains",
+    "closes_attempt",
+];
+
 fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
     let window = first_window(v)?;
+    only("expected", &v.expected, &["all_cases_match"])?;
     let mut diffs = Vec::new();
     for case in v
         .input
@@ -811,10 +823,11 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
         let obs = h.caller("observer")?;
         let r = h.call(
             &obs,
-            "shadow.submit",
+            "paseo.shadow.submit",
             &json!({"window_id": window, "observations": observations}),
         );
         let e = field(case, "expected")?;
+        only(name, e, &FLOW_KEYS)?;
         if let Some(code) = e.get("error_code") {
             if r.code() != code.as_str() {
                 diffs.push(format!("{name}: code {:?}, want {code}", r.code()));
@@ -835,6 +848,17 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
         {
             diffs.push(format!("{name}: status {}, want {s}", at(&last, "status")));
         }
+        if let Some(want) = e.get("statuses") {
+            let results = result.get("results").and_then(Value::as_array);
+            let each = results
+                .into_iter()
+                .flatten()
+                .map(|r| at(r, "status").clone());
+            let got = Value::Array(each.collect());
+            if &got != want {
+                diffs.push(format!("{name}: statuses {got}, want {want}"));
+            }
+        }
         if let Some(reason) = e.get("reason")
             && last.get("reason") != Some(reason)
         {
@@ -851,7 +875,7 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
         let op = h.caller("operator")?;
         let stages = h.call(
             &op,
-            "shadow.stages",
+            "paseo.shadow.stages",
             &json!({"swarm_id": h.swarm.to_string(), "window_id": window, "limit": 200}),
         );
         let records: Vec<Value> = stages
@@ -873,6 +897,11 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
         {
             diffs.push(format!("{name}: classification {class}, want kind {k}"));
         }
+        if let Some(code) = e.get("code")
+            && class.get("code") != Some(code)
+        {
+            diffs.push(format!("{name}: classification {class}, want code {code}"));
+        }
         if let Some(m) = e.get("missing_contains") {
             let has = at(&class, "missing")
                 .as_array()
@@ -891,7 +920,7 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
             } else {
                 let report = h.call(
                     &op,
-                    "shadow.report",
+                    "paseo.shadow.report",
                     &json!({"swarm_id": h.swarm.to_string(), "window_id": window}),
                 );
                 let counted: Vec<Value> = report
@@ -917,7 +946,7 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
             }
             let r = h.call(
                 &obs,
-                "shadow.submit",
+                "paseo.shadow.submit",
                 &json!({"window_id": window, "observations": [again]}),
             );
             let reason = r
@@ -939,19 +968,19 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
 fn default_params(v: &Vector, method: &str) -> Result<Value, String> {
     let swarm = crate::harness::SWARM;
     Ok(match method {
-        "shadow.window.open" => {
+        "paseo.shadow.window.open" => {
             json!({"swarm_id": swarm, "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
             "operation_id": "case-open", "policy_revision": 3, "control_revision": 2,
             "mode_revision": 1, "trust": {"host": "sandboxed", "operator_approved_baseline": true,
             "members_sandboxed": true}})
         }
-        "shadow.submit" => {
+        "paseo.shadow.submit" => {
             json!({"window_id": first_window(v).unwrap_or_default(), "observations": [
             {"observation_id": "case-1", "observed_at": 1_050_000, "capture": {"run_id": "r", "ordinal": 1},
              "kind": "fact", "fact": "occupancy", "data": {"member_id": "bob", "agent_ref": "agent-bob",
              "state": "idle", "reserved": false}}]})
         }
-        "shadow.windows" | "shadow.report" => json!({"swarm_id": swarm}),
+        "paseo.shadow.windows" | "paseo.shadow.report" => json!({"swarm_id": swarm}),
         "message.send" => {
             json!({"swarm_id": swarm, "from": {"session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1},
             "to": "bob", "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "case"})
@@ -967,11 +996,10 @@ fn default_params(v: &Vector, method: &str) -> Result<Value, String> {
 fn call_at<S: FixtureStore>(
     h: &mut Harness<S>,
     caller: swarm_kernel_server::Caller,
-    version: Version,
     method: &str,
     params: &Value,
 ) -> (Option<Value>, bool) {
-    let mut conn = Connection::authenticated_at(caller.clone(), version);
+    let mut conn = Connection::authenticated(caller.clone());
     let payload = json!({"id": 1, "method": method, "params": params}).to_string();
     match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
         Step::Respond { reply, close } => {
@@ -988,44 +1016,16 @@ fn call_at<S: FixtureStore>(
     }
 }
 
-fn version_of(case: &Value) -> Result<Version, String> {
-    match text(case, "version")? {
-        "0.1" => Ok(Version::V0_1),
-        "0.2" => Ok(Version::V0_2),
-        other => Err(format!("version {other}")),
-    }
-}
-
-fn version_cases<S: FixtureStore>(v: &Vector) -> Out {
-    let mut diffs = Vec::new();
-    for case in v
-        .input
-        .get("cases")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let name = text(case, "name")?;
-        let (mut h, _) = harness::<S>(v)?;
-        let method = text(case, "method")?;
-        let params = match case.get("params") {
-            Some(p) => p.clone(),
-            None => default_params(v, method)?,
-        };
-        let caller = h.caller(text(case, "caller")?)?;
-        let (reply, closed) = call_at(&mut h, caller, version_of(case)?, method, &params);
-        check_case(
-            name,
-            field(case, "expected")?,
-            reply.as_ref(),
-            closed,
-            &mut diffs,
-        );
-    }
-    finish(diffs, None)
-}
-
 fn check_case(name: &str, e: &Value, reply: Option<&Value>, closed: bool, diffs: &mut Vec<String>) {
+    let known = [
+        "error_code",
+        "close_connection",
+        "accepted",
+        "result_fields_only",
+    ];
+    if let Err(e) = only(name, e, &known) {
+        diffs.push(e);
+    }
     let code = reply.and_then(|r| r.get("error")?.get("code")?.as_str());
     if let Some(want) = e.get("error_code").and_then(Value::as_str)
         && code != Some(want)
@@ -1085,12 +1085,12 @@ fn observer_cases<S: FixtureStore>(v: &Vector) -> Out {
         };
         let (mut h, _) = harness::<S>(v)?;
         let mut params = default_params(v, method).unwrap_or(json!({}));
-        if method == "shadow.submit" && first_window(v).is_err() {
+        if method == "paseo.shadow.submit" && first_window(v).is_err() {
             let op = h.caller("operator")?;
             let open = h.call(
                 &op,
-                "shadow.window.open",
-                &default_params(v, "shadow.window.open")?,
+                "paseo.shadow.window.open",
+                &default_params(v, "paseo.shadow.window.open")?,
             );
             let id = open
                 .ok()
@@ -1099,7 +1099,7 @@ fn observer_cases<S: FixtureStore>(v: &Vector) -> Out {
             put(&mut params, "window_id", id);
         }
         let caller = h.caller(text(case, "role")?)?;
-        let (reply, closed) = call_at(&mut h, caller, version_of(case)?, method, &params);
+        let (reply, closed) = call_at(&mut h, caller, method, &params);
         check_case(
             name,
             field(case, "expected")?,

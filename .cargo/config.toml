@@ -1,6 +1,15 @@
 # Applies to every cargo command run from the repository root or below.
-# The shared Raspberry Pi host has little memory headroom and no spare swap:
-# cap parallel compile jobs at 2 (ADR 261208-014704). CI may override with
-# CARGO_BUILD_JOBS; do not override it on the shared host.
+# The development host is a shared x86_64 machine with other users: cap
+# parallel compile jobs at 16 (AGENTS.md "Host limits"). CI may override
+# with CARGO_BUILD_JOBS; do not raise it on the shared host.
 [build]
-jobs = 2
+jobs = 16
+
+# SQLite without its memory statistics. With them, every allocation in the process takes one
+# lock: test threads then mostly wait for each other (`settling::` of `damaged_swarm`, 16
+# threads: 174 s, and 10.5 s without). Without them, `sqlite3_memory_used`,
+# `sqlite3_memory_highwater` and the heap limits do nothing; the kernel uses none of them.
+# A LIBSQLITE3_FLAGS in the environment replaces this one: repeat the option there.
+# `crates/store/tests/sqlite_build.rs` checks it.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"

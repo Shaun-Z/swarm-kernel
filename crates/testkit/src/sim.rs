@@ -37,7 +37,6 @@ pub enum Caller {
 /// One step applied to the delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimOp {
-    Enqueue,
     Lease,
     /// `by_holder`: the caller is the driver that holds or last held the lease.
     Report {
@@ -52,13 +51,14 @@ pub enum SimOp {
     },
     Resolve {
         caller: Caller,
-        requeue: Option<bool>,
+        event: DeliveryEvent,
     },
     Deadline,
     AuthorizationLost,
     LeaseLapsed,
-    GraceExpired,
-    RestartWithinGrace,
+    /// The kernel starts again and runs its first timer pass: the attachment of every
+    /// lease is over (SPEC §14.2).
+    Restart,
 }
 
 /// Why a step was refused.
@@ -78,6 +78,8 @@ pub struct DeliverySim {
     pub driver: DriverTraits,
     /// The current lease is open (SPEC §7.1), kept as data as a store would.
     pub lease_open: bool,
+    /// Leases up to this epoch were issued to an attachment that is over.
+    revoked_to: u64,
     pub history: Vec<DeliveryState>,
     pub audit_events: usize,
 }
@@ -88,11 +90,8 @@ impl DeliverySim {
             status,
             lease_epoch,
             driver,
-            lease_open: lease_epoch > 0
-                && !matches!(
-                    status.state,
-                    DeliveryState::Admitted | DeliveryState::Queued
-                ),
+            lease_open: lease_epoch > 0 && status.state != DeliveryState::Queued,
+            revoked_to: 0,
             history: vec![status.state],
             audit_events: 0,
         }
@@ -124,7 +123,6 @@ impl DeliverySim {
     pub fn apply(&mut self, op: SimOp) -> Result<(), SimError> {
         let state = self.status.state;
         match op {
-            SimOp::Enqueue => self.apply_event(DeliveryEvent::Enqueue),
             SimOp::Lease => {
                 if state != DeliveryState::Queued {
                     return Ok(()); // nothing to lease: an empty result
@@ -144,6 +142,9 @@ impl DeliverySim {
             } => {
                 if !by_holder || self.lease_epoch == 0 {
                     return Err(SimError::Code(ErrorCode::NotFound)); // never leased to the caller
+                }
+                if lease_epoch != 0 && lease_epoch <= self.revoked_to {
+                    return Err(SimError::Code(ErrorCode::Conflict)); // `epoch_advanced`
                 }
                 let context = ReportContext {
                     status: self.status,
@@ -171,27 +172,27 @@ impl DeliverySim {
                 }
                 self.apply_event(event)
             }
-            SimOp::Resolve { caller, requeue } => {
+            SimOp::Resolve { caller, event } => {
                 if caller != Caller::Operator {
                     return Err(SimError::Code(ErrorCode::Forbidden));
                 }
-                if state != DeliveryState::Uncertain {
+                let from = match event {
+                    DeliveryEvent::OperatorCancel => DeliveryState::Queued,
+                    _ => DeliveryState::Uncertain,
+                };
+                if state != from {
                     return Err(SimError::Code(ErrorCode::Conflict));
                 }
-                let event = match requeue {
-                    None => DeliveryEvent::OperatorAbandon,
-                    Some(accept_duplicate) => DeliveryEvent::OperatorRequeue { accept_duplicate },
-                };
                 self.apply_event(event)
             }
             SimOp::Deadline => self.apply_event(DeliveryEvent::Deadline),
             SimOp::AuthorizationLost => self.apply_event(DeliveryEvent::AuthorizationLost),
-            SimOp::LeaseLapsed | SimOp::GraceExpired if state != DeliveryState::Dispatching => {
-                Ok(())
-            }
+            SimOp::LeaseLapsed if state != DeliveryState::Dispatching => Ok(()),
             SimOp::LeaseLapsed => self.apply_event(DeliveryEvent::LeaseLapsed),
-            SimOp::GraceExpired => self.apply_event(DeliveryEvent::GraceExpired),
-            SimOp::RestartWithinGrace => Ok(()),
+            SimOp::Restart => {
+                self.revoked_to = self.lease_epoch;
+                self.apply(SimOp::LeaseLapsed)
+            }
         }
     }
 }
@@ -200,7 +201,16 @@ impl DeliverySim {
 /// state is `to`, for either driver kind.
 pub fn reachable(from: DeliveryState, outcome_unknown: bool, to: DeliveryState) -> bool {
     let current = DeliveryStatus::new(from, outcome_unknown);
-    DeliveryEvent::ALL.iter().any(|event| {
+    // A delivery without the stranded mark (SPEC §15.9), as every state-machine
+    // vector describes it: the stranded deadline is not an event it can meet. Nor is
+    // the recipient's acknowledgement, the only way to `consumed`: the vectors say that
+    // nothing else leads there. Nor is the cancel of an operator (0.4): what the vectors refuse,
+    // the kernel still never does by itself.
+    let asked = [DeliveryEvent::Acknowledge, DeliveryEvent::OperatorCancel];
+    let mut described = DeliveryEvent::ALL
+        .iter()
+        .filter(|e| !e.needs_stranded_mark() && !asked.contains(e));
+    described.any(|event| {
         [false, true].iter().any(|idem| {
             transition(
                 current,
@@ -218,6 +228,55 @@ pub fn reachable(from: DeliveryState, outcome_unknown: bool, to: DeliveryState) 
 mod tests {
     use super::*;
     use DeliveryState as S;
+
+    /// The acknowledgement is the one way into `consumed` (SPEC §15.9), from the four
+    /// open states, and there is no way out.
+    #[test]
+    fn only_an_acknowledgement_consumes() {
+        for from in S::ALL {
+            for unknown in [false, true] {
+                assert!(!reachable(from, unknown, S::Consumed), "{from:?}");
+                let current = DeliveryStatus::new(from, unknown);
+                for event in DeliveryEvent::ALL {
+                    let next =
+                        transition(current, event, DriverTraits::default()).map(|t| t.next.state);
+                    let open = matches!(
+                        from,
+                        S::Queued | S::Dispatching | S::HandedOff | S::Uncertain
+                    );
+                    if event == DeliveryEvent::Acknowledge && open {
+                        assert_eq!(next, Ok(S::Consumed), "{from:?}");
+                    } else if from != S::Consumed {
+                        assert_ne!(next, Ok(S::Consumed), "{from:?} {event:?}");
+                    }
+                }
+            }
+        }
+        for to in S::ALL {
+            assert!(!reachable(S::Consumed, false, to), "{to:?}");
+        }
+    }
+
+    /// The stranded deadline is the one way from `uncertain` to `expired` (SPEC
+    /// §15.9), and only a marked delivery meets it.
+    #[test]
+    fn only_a_stranded_delivery_goes_from_uncertain_to_expired() {
+        assert!(!reachable(S::Uncertain, true, S::Expired));
+        assert!(!reachable(S::Uncertain, false, S::Expired));
+        let marked: Vec<_> = DeliveryEvent::ALL
+            .iter()
+            .filter(|e| e.needs_stranded_mark())
+            .collect();
+        assert_eq!(marked, [&DeliveryEvent::StrandedDeadline]);
+        let next = transition(
+            DeliveryStatus::new(S::Uncertain, true),
+            DeliveryEvent::StrandedDeadline,
+            DriverTraits::default(),
+        )
+        .unwrap()
+        .next;
+        assert_eq!(next, DeliveryStatus::new(S::Expired, true));
+    }
 
     #[test]
     fn late_report_after_lapse_is_accepted_but_not_after_requeue() {

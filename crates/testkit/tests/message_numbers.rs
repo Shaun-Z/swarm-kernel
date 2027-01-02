@@ -6,14 +6,15 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_core::authority::{
-        Authority, ModeChange, NativeMode, OwnCounter, Revisions, SwitchCommit, SwitchStep,
+    use swarm_kernel_core::authority::Authority;
+    use swarm_kernel_core::ext_paseo::switch::{
+        ModeChange, NativeMode, OwnCounter, Revisions, SwitchCommit, SwitchStep, SwitchStore as _,
         SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
     };
     use swarm_kernel_core::ids::{NodeId, SwarmId, TransitionId};
     use swarm_kernel_core::lineage::LifecycleWrite;
     use swarm_kernel_core::traits::{StoreError, WallMs};
-    use swarm_kernel_proto::authority::manifest_digest;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
@@ -44,22 +45,25 @@ mod tests {
     }
 
     fn policy() -> Value {
-        json!({"format": 1, "orchestrator_member_id": "lead",
+        json!({"format": 2, "orchestrator_member_id": "lead",
             "roles": [{"role_id": "worker", "grants": [
                 {"capability": "team.message", "scope": "*"}]}],
             "members": [
-                {"member_id": "lead", "role_id": "worker", "provider": "claude"},
-                {"member_id": "alice", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
+                {"member_id": "lead", "role_id": "worker", "pool": "claude"},
+                {"member_id": "alice", "role_id": "worker", "pool": "codex"}],
+            "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}})
     }
 
     /// The revisions and the epoch a begin expects, in the order of the SPEC.
     fn expected(mut p: Value, [mode, policy, placement, epoch]: [u64; 4]) -> Value {
         p["expected_mode_revision"] = json!(mode);
         p["expected_policy_revision"] = json!(policy);
-        p["expected_lineage_revision"] = json!(0);
-        p["expected_placement_revision"] = json!(placement);
-        p["expected_driver_epoch"] = json!(epoch);
+        // Members and drivers change them, so a switch to `native` does not name them.
+        if p["to"] != "native" {
+            p["expected_placement_revision"] = json!(placement);
+            p["expected_lineage_revision"] = json!(0);
+            p["expected_driver_epoch"] = json!(epoch);
+        }
         p
     }
 
@@ -88,30 +92,30 @@ mod tests {
         expected(p, now)
     }
 
-    const FIRST: [u64; 4] = [0, 1, 0, 0];
+    const FIRST: [u64; 4] = [2, 1, 0, 0];
 
-    /// A `native` Swarm whose own node has the number 7 already; every begin of this file
+    /// A Swarm that was handed back, whose own node has the number 7 already; every begin of this file
     /// is approved.
     fn fixture() -> Value {
         let grants: Vec<Value> = [
             to_kernel("op-b", 41, FIRST),
             to_kernel("op-b2", 41, FIRST),
-            to_kernel("op-b3", 45, [2, 2, 1, 2]),
-            to_native("op-o", [1, 2, 1, 1]),
+            to_kernel("op-b3", 45, [4, 2, 1, 3]),
+            to_native("op-o", [3, 2, 1, 1]),
         ]
         .into_iter()
         .map(|p| {
-            json!({"operator": "operator", "kind": "operation", "method": "swarm.mode.begin",
+            json!({"operator": "operator", "kind": "operation", "method": "paseo.swarm.mode.begin",
                 "operation_id": p["operation_id"].clone(), "swarm_id": SWARM,
-                "request": {"method": "swarm.mode.begin", "params": p}})
+                "request": {"method": "paseo.swarm.mode.begin", "params": p}})
         })
         .collect();
         json!({
             "policy": policy(),
             "authority": {SWARM: {"authority": "native", "native_mode": "off",
-                "mode_revision": 0}},
+                "mode_revision": 2}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": ["ack", "lifecycle"]}},
             "passphrases": ["operator"],
@@ -128,7 +132,7 @@ mod tests {
     }
 
     fn begin(name: &str, params: Value) -> Value {
-        step(name, "swarm.mode.begin", params)
+        step(name, "paseo.swarm.mode.begin", params)
     }
 
     /// Commits the transition step `of` began; toward `kernel` with both sessions.
@@ -138,17 +142,17 @@ mod tests {
         if bind {
             let bound = |m: &str| {
                 json!({"member_id": m, "driver_id": DRV,
-                "binding": {"kind": "paseo", "agent_id": m}})
+                "binding": {"kind": "paseo", "handle": m}})
             };
             p["bindings"] = json!([bound("lead"), bound("alice")]);
         }
-        step(name, "swarm.mode.commit", p)
+        step(name, "paseo.swarm.mode.commit", p)
     }
 
     fn attach(mode: u64) -> Value {
         json!({"name": format!("attach-{mode}"), "caller": "driver", "connection": "w",
             "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": mode,
-                "expected_mode_revision": mode, "operation_id": format!("op-attach-{mode}")}})
+                "binding_kinds": ["paseo"], "operation_id": format!("op-attach-{mode}")}})
     }
 
     /// `lead` writes to `alice` from the session commit step `of` made.
@@ -177,7 +181,7 @@ mod tests {
             faulty["fail_point"] = json!(point);
             let abort = step(
                 "abort",
-                "swarm.mode.abort",
+                "paseo.swarm.mode.abort",
                 json!({"operation_id": "op-x", "reason": "cancelled",
                     "use_results": {"transition_id": "b.transition_id"}}),
             );
@@ -199,7 +203,7 @@ mod tests {
                     abort,
                     begin("b2", to_kernel("op-b2", 3, FIRST)),
                     commit("c", "op-c2", "b2", true),
-                    attach(1),
+                    attach(3),
                     send("m", "c")
                 ]),
                 json!({"step_expectations": [
@@ -210,7 +214,7 @@ mod tests {
                     begin("b", to_kernel("op-b", 41, FIRST)),
                     faulty,
                     commit("c", "op-c", "b", true),
-                    attach(1),
+                    attach(3),
                     send("m", "c")
                 ]),
                 json!({"step_expectations": [
@@ -223,8 +227,8 @@ mod tests {
         }
     }
 
-    /// A switch an earlier kernel began has no number: its commit is refused and leaves
-    /// it open, an abort closes it, and a new begin with the number works.
+    /// The number of an open switch is lost: its commit is refused and nothing goes on in the
+    /// Swarm.
     #[test]
     fn a_transition_without_the_number_cannot_commit() {
         run(
@@ -232,36 +236,28 @@ mod tests {
                 begin("b", to_kernel("op-b", 41, FIRST)),
                 {"name": "old", "forget_message_numbers": true},
                 commit("refused", "op-c", "b", true),
-                step("get", "swarm.mode.get", json!({"swarm_id": SWARM})),
-                step("abort", "swarm.mode.abort", json!({"operation_id": "op-x",
-                    "reason": "begun by an earlier kernel",
-                    "use_results": {"transition_id": "b.transition_id"}})),
-                begin("b2", to_kernel("op-b2", 41, FIRST)),
-                commit("c", "op-c2", "b2", true),
-                attach(1),
-                send("m", "c")
+                step("get", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
+                commit("again", "op-c2", "b", true)
             ]),
             json!({
                 "step_expectations": [
-                    {"name": "refused", "error_code": "conflict", "error_data_absent": true},
-                    {"name": "get", "result_fields": {"record.transition.phase": "fencing_in"}},
-                    {"name": "abort", "result_fields": {"mode_revision": 0}},
-                    numbered("m", 42)
+                    {"name": "refused", "error_code": "corrupt_store"},
+                    {"name": "get", "error_code": "corrupt_store"},
+                    {"name": "again", "error_code": "corrupt_store"}
                 ],
-                "audit_counts": {"swarm.mode.commit": 1}
+                "audit_counts": {"swarm.mode.commit": 0}
             }),
         );
     }
 
-    /// A hand-back record of an earlier kernel has no number: its header is refused, not
-    /// read as 0, it cannot be consumed, and its other parts stay readable. The next
-    /// switch does not need it.
+    /// A hand-back record whose number is lost is damaged: it is not read as 0, and it cannot
+    /// be consumed.
     #[test]
     fn a_hand_back_without_the_number_is_refused() {
         let get = |name: &str, part: &str| {
             step(
                 name,
-                "swarm.handback.get",
+                "paseo.swarm.handback.get",
                 json!({"swarm_id": SWARM, "part": part,
                     "use_results": {"handback_id": "o2.handback_id"}}),
             )
@@ -270,42 +266,230 @@ mod tests {
             json!([
                 begin("b", to_kernel("op-b", 41, FIRST)),
                 commit("c", "op-c", "b", true),
-                begin("o", to_native("op-o", [1, 2, 1, 1])),
+                begin("o", to_native("op-o", [3, 2, 1, 1])),
                 commit("o2", "op-o2", "o", false),
                 {"name": "old", "forget_message_numbers": true},
                 get("header", "header"),
-                get("policy", "policy"),
-                get("lineage", "lineage"),
-                step("mode", "swarm.mode.get", json!({"swarm_id": SWARM})),
-                step("consume", "swarm.handback.consume", json!({"swarm_id": SWARM,
+                step("mode", "paseo.swarm.mode.get", json!({"swarm_id": SWARM})),
+                step("consume", "paseo.swarm.handback.consume", json!({"swarm_id": SWARM,
                     "consumer_operation_id": "op-plugin",
-                    "use_results": {"handback_id": "mode.last_handback.handback_id",
-                        "handback_digest": "mode.last_handback.handback_digest"}})),
+                    "use_results": {"handback_id": "o2.handback_id",
+                        "handback_digest": "o2.handback_digest"}})),
                 {"name": "show", "receipt_show": {"params": {
                     "use_results": {"handback_id": "o2.handback_id"}}}},
                 {"name": "consume_cli", "receipt_consume": {"params": {"swarm_id": SWARM,
                     "operation_id": "op-o", "consumer_operation_id": "op-cli",
-                    "use_results": {"handback_id": "mode.last_handback.handback_id",
-                        "handback_digest": "mode.last_handback.handback_digest"}}}},
-                begin("b3", to_kernel("op-b3", 45, [2, 2, 1, 2])),
-                commit("c3", "op-c3", "b3", true),
-                attach(3),
-                send("m", "c3")
+                    "use_results": {"handback_id": "o2.handback_id",
+                        "handback_digest": "o2.handback_digest"}}}}
             ]),
             json!({
                 "step_expectations": [
-                    {"name": "header", "error_code": "conflict", "error_data_absent": true},
-                    {"name": "policy", "result_has": ["policy"]},
-                    {"name": "lineage", "result_has": ["lineage"]},
-                    {"name": "mode", "result_has": ["last_handback"]},
-                    {"name": "consume", "error_code": "conflict", "error_data_absent": true},
-                    {"name": "show", "error_code": "conflict"},
-                    {"name": "consume_cli", "error_code": "conflict"},
-                    numbered("m", 46)
+                    {"name": "header", "error_code": "corrupt_store"},
+                    {"name": "mode", "result_fields": {"handback_damaged": true, "last_origin_seq": 41}},
+                    {"name": "consume", "error_code": "corrupt_store"},
+                    {"name": "show", "error_code": "corrupt_store"},
+                    {"name": "consume_cli", "error_code": "corrupt_store"}
                 ],
                 "audit_counts": {"swarm.handback.consumed": 0}
             }),
         );
+    }
+
+    /// `paseo.swarm.mode.get` names the number that the next message follows, before, in and after
+    /// each switch. `third` is the number of the host for the last one.
+    fn the_answer_names_the_counter(first: u64, third: u64) {
+        let mut fixture = fixture();
+        if first == 0 {
+            fixture["messages"] = json!([]);
+        }
+        fixture["grants"][2]["request"]["params"]["last_native_seq"] = json!(third);
+        let get = |name: &str| step(name, "paseo.swarm.mode.get", json!({"swarm_id": SWARM}));
+        let abort = step(
+            "abort",
+            "paseo.swarm.mode.abort",
+            json!({"operation_id": "op-x", "reason": "cancelled",
+                "use_results": {"transition_id": "b.transition_id"}}),
+        );
+        // Nobody takes the message, so it ends with the deadline.
+        let mut drained = commit("o2", "op-o2", "o", false);
+        drained["advance_ms"] = json!(DRAIN);
+        let steps = json!([
+            get("new"),
+            begin("b", to_kernel("op-b", 41, FIRST)),
+            get("open"),
+            abort,
+            get("aborted"),
+            begin("b2", to_kernel("op-b2", 41, FIRST)),
+            commit("c", "op-c", "b2", true),
+            get("kernel"),
+            attach(3),
+            send("m", "c"),
+            get("sent"),
+            begin("o", to_native("op-o", [3, 2, 1, 1])),
+            get("draining"),
+            drained,
+            get("back"),
+            begin("b3", to_kernel("op-b3", third, [4, 2, 1, 3])),
+            commit("c3", "op-c3", "b3", true),
+            get("again"),
+        ]);
+        let named =
+            |name: &str, n: u64| json!({"name": name, "result_fields": {"message_counter": n}});
+        let v = Vector {
+            path: "inline.json".into(),
+            id: "inline".into(),
+            applies_to: "kernel".into(),
+            area: "authority".into(),
+            input: json!({"fixture": fixture, "steps": steps}),
+            expected: json!({"step_expectations": [
+                named("new", first), named("open", first), named("aborted", first),
+                named("kernel", 41), named("sent", 42), named("draining", 42), named("back", 42),
+                named("again", third.max(42))]}),
+        };
+        assert_eq!(run_with::<MemoryStore>(&v), Verdict::Passed, "memory");
+        assert_eq!(run_with::<SqliteStore>(&v), Verdict::Passed, "sqlite");
+    }
+
+    #[test]
+    fn the_answer_names_the_counter_and_takes_a_higher_number() {
+        the_answer_names_the_counter(7, 45);
+    }
+
+    #[test]
+    fn the_answer_names_the_counter_and_keeps_its_own() {
+        the_answer_names_the_counter(0, 3);
+    }
+
+    /// A counter that is lost, or below a number that something else in the ledger names, is never
+    /// shown as a number. A Swarm where nobody ever took one has 0.
+    #[test]
+    fn a_lost_counter_is_never_nothing() {
+        let shown = |changes: &[&str], messages: bool| {
+            let mut fixture = fixture();
+            if !messages {
+                fixture["messages"] = json!([]);
+            }
+            let mut h = authority_harness::<SqliteStore>(&fixture).unwrap();
+            let operator = h.caller("operator").unwrap();
+            for sql in changes {
+                let done = h.service.store_mut().change_silently(sql);
+                assert!(done.is_ok(), "{sql}");
+            }
+            let r = h.call(
+                &operator,
+                "paseo.swarm.mode.get",
+                &json!({"swarm_id": SWARM}),
+            );
+            let answer = r.ok().unwrap();
+            let damaged = answer.get("message_counter_damaged").is_some();
+            assert_ne!(damaged, answer.get("message_counter").is_some());
+            // It marks nothing: the Swarm is served as before.
+            let r = h.call(&operator, "policy.get", &json!({"swarm_id": SWARM}));
+            assert!(r.ok().is_some(), "{changes:?} {:?}", r.result);
+            answer.get("message_counter").and_then(Value::as_u64)
+        };
+        assert_eq!(shown(&[], false), Some(0));
+        assert_eq!(shown(&[], true), Some(7));
+        // The highest stored message has the number 7.
+        for change in ["DELETE FROM seqs", "UPDATE seqs SET last = 6"] {
+            assert_eq!(shown(&[change], true), None, "{change}");
+        }
+        for no_number in ["UPDATE seqs SET last = 0", "UPDATE seqs SET last = -1"] {
+            let changes = [no_number, "DELETE FROM deliveries", "DELETE FROM messages"];
+            assert_eq!(shown(&changes, true), None, "{no_number}");
+        }
+        // Only the copy beside the hand-back names it, and only for its own node. The record itself
+        // is lost here.
+        let other = NodeId::from_u128(9).to_string();
+        for (node, n, wanted) in [
+            (NODE, 5, None),
+            (NODE, 0, Some(0)),
+            (other.as_str(), 5, Some(0)),
+        ] {
+            let left =
+                format!("INSERT INTO paseo_handed_back VALUES ('{SWARM}', 'hb', 1, '{node}', {n})");
+            assert_eq!(shown(&[&left], false), wanted, "{node} {n}");
+        }
+        // Only a switch names it.
+        let switch = |begin: &str| {
+            format!(
+                "INSERT INTO paseo_swarm_transitions (transition_id, swarm_id, operation_id,
+                     from_authority, to_authority, phase, started_at, drain_deadline, committed_at,
+                     principal, begin_params, mode_revision, policy_revision, lineage_revision,
+                     placement_revision, closed_at)
+                 VALUES ('trn_0123456789ABCDEFGHJKMNPQRS', '{SWARM}', 'op', 'native', 'kernel',
+                     'committed', 1, 2, 3, 'p', CAST('{begin}' AS BLOB), 0, 0, 0, 0, 3)"
+            )
+        };
+        for (begin, wanted) in [
+            (r#"{"last_native_seq": 41}"#, None),
+            (r#"{"last_native_seq": 0}"#, Some(0)),
+            ("{}", None),
+            ("no json", None),
+        ] {
+            assert_eq!(shown(&[&switch(begin)], false), wanted, "{begin}");
+        }
+        let above = [
+            switch(r#"{"last_native_seq": 41}"#),
+            format!("INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 41)"),
+        ];
+        assert_eq!(shown(&[&above[0], &above[1]], false), Some(41));
+    }
+
+    /// How long `paseo.swarm.mode.get` takes for a Swarm without a counter: beside a large audit,
+    /// and beside many switches.
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_time_of_an_answer_without_a_counter() {
+        let time = |events: u32, switches: u32| {
+            let mut fixture = fixture();
+            fixture["messages"] = json!([]);
+            let mut h = authority_harness::<SqliteStore>(&fixture).unwrap();
+            let store = h.service.store_mut();
+            let numbers = |n: u32| {
+                format!(
+                    "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < {n})"
+                )
+            };
+            if events > 0 {
+                let sql = format!(
+                    "INSERT INTO audit (at, swarm, kind, detail, actor) {}
+                     SELECT n, '{SWARM}', 'policy.commit', 'revision ' || n, 'kernel' FROM i",
+                    numbers(events)
+                );
+                store.change_silently(&sql).unwrap();
+            }
+            if switches > 0 {
+                let sql = format!(
+                    "INSERT INTO paseo_swarm_transitions (transition_id, swarm_id, operation_id,
+                         from_authority, to_authority, phase, started_at, drain_deadline,
+                         committed_at, principal, begin_params, mode_revision, policy_revision,
+                         lineage_revision, placement_revision, closed_at) {}
+                     SELECT 'trn_' || substr('00000000000000000000000000' || n, -26), '{SWARM}',
+                         'op' || n, 'native', 'kernel', 'committed', 1, 2, 3, 'p',
+                         CAST('{{\"last_native_seq\":0}}' AS BLOB), 0, 0, 0, 0, 3 FROM i",
+                    numbers(switches)
+                );
+                store.change_silently(&sql).unwrap();
+            }
+            let node = NODE.parse().unwrap();
+            let swarm = SWARM.parse().unwrap();
+            let mut took = Vec::new();
+            for _ in 0..50 {
+                let began = std::time::Instant::now();
+                assert_eq!(h.service.store().message_counter(&swarm, &node), Ok(0));
+                took.push(began.elapsed());
+            }
+            took.sort();
+            println!(
+                "{events} events, {switches} switches: median {:?}",
+                took[25]
+            );
+        };
+        time(0, 0);
+        time(500_000, 0);
+        time(0, 100);
+        time(0, 10_000);
     }
 
     /// The store's own check, in the commit's transaction: a counter that is not the one
@@ -317,7 +501,7 @@ mod tests {
         let node: NodeId = NODE.parse().unwrap();
         let other = NodeId::from_u128(9);
         let revisions = Revisions {
-            mode: 0,
+            mode: 2,
             policy: 1,
             lineage: 0,
             placement: 0,
@@ -366,7 +550,7 @@ mod tests {
                 change: ModeChange {
                     authority: Authority::Kernel,
                     native_mode: NativeMode::Off,
-                    mode_revision: 1,
+                    mode_revision: 3,
                     driver_epoch: 1,
                 },
                 lifecycle: LifecycleWrite::new(swarm, WallMs(NOW), 0),

@@ -1,0 +1,415 @@
+{
+  "id": "policy-v04-capability-check-no-guide-rules",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 \u2014 capability.check drops guide rules (a)/(b): purpose is an opaque 1-64 byte string (schema pattern incl. uppercase and : / + accepted; old model_guide string is just opaque), paseo:swarm.propose no longer implies paseo:read, a named orchestrator has no implicit read/propose, and team.message with scope still matches message.send; empty/>64-byte purpose and old core names swarm.propose are invalid_params. [ATK-050, ATK-060]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 2,
+        "roles": [
+          {
+            "role_id": "lead_role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "paseo:read",
+                "scope": [
+                  "list_models",
+                  "list_providers"
+                ]
+              }
+            ]
+          },
+          {
+            "role_id": "propose_role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "paseo:swarm.propose"
+              }
+            ]
+          },
+          {
+            "role_id": "orch_role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "terminate_role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "swarm.terminate"
+              }
+            ]
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "lead_role"
+          },
+          {
+            "member_id": "proposer",
+            "role_id": "propose_role"
+          },
+          {
+            "member_id": "orchonly",
+            "role_id": "orch_role"
+          },
+          {
+            "member_id": "term",
+            "role_id": "terminate_role"
+          },
+          {
+            "member_id": "worker",
+            "role_id": "worker"
+          }
+        ],
+        "concurrency": {
+          "pools": {},
+          "expiry_minutes": 30
+        },
+        "orchestrator_member_id": "orchonly"
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "member_id": "lead",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "proposer",
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "orchonly",
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "term",
+          "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "worker",
+          "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      }
+    },
+    "steps": [
+      {
+        "name": "attach",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-attach"
+        }
+      },
+      {
+        "name": "purpose_opaque_allowed",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "Audit/Run:1",
+          "scope": "list_models"
+        }
+      },
+      {
+        "name": "purpose_old_guide_string_opaque_ok",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "model_guide.read",
+          "scope": "list_providers"
+        }
+      },
+      {
+        "name": "proposer_is_not_read",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "proposer_propose_allowed",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:swarm.propose",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "orchonly_not_implicit_read",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "orchonly_not_implicit_propose",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:swarm.propose",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "terminate_grant_allowed",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "swarm.terminate",
+          "purpose": "check"
+        }
+      },
+      {
+        "name": "worker_team_message_allowed",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "team.message",
+          "purpose": "check",
+          "scope": "lead"
+        }
+      },
+      {
+        "name": "empty_purpose_invalid",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": ""
+        }
+      },
+      {
+        "name": "too_long_purpose_invalid",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "paseo:read",
+          "purpose": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      {
+        "name": "old_swarm_propose_invalid",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "capability.check",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "actor": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "capability": "swarm.propose",
+          "purpose": "check"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "purpose_opaque_allowed",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "purpose_old_guide_string_opaque_ok",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "proposer_is_not_read",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "proposer_propose_allowed",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "orchonly_not_implicit_read",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "orchonly_not_implicit_propose",
+        "result_fields": {
+          "allowed": false
+        }
+      },
+      {
+        "name": "terminate_grant_allowed",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "worker_team_message_allowed",
+        "result_fields": {
+          "allowed": true
+        }
+      },
+      {
+        "name": "empty_purpose_invalid",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "too_long_purpose_invalid",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "old_swarm_propose_invalid",
+        "error_code": "invalid_params"
+      }
+    ]
+  }
+}

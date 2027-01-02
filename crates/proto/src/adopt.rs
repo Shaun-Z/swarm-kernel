@@ -2,7 +2,8 @@
 //! `adopt_record`). Output only: no request file, no wire method and no stored copy.
 
 use serde::Serialize;
-use swarm_kernel_core::authority::{Authority, TransitionPhase};
+use swarm_kernel_core::authority::Authority;
+use swarm_kernel_core::ext_paseo::switch::TransitionPhase;
 use swarm_kernel_core::ids::{OperationId, OperatorId, SwarmId, TransitionId};
 use swarm_kernel_core::traits::PrincipalRef;
 
@@ -17,7 +18,8 @@ pub struct AdoptRecord {
     pub adopted: bool,
     pub swarm_id: Str<SwarmId>,
     pub operator: Str<OperatorId>,
-    /// Who had the Swarm before, if the store still says so. Information only.
+    /// Who got the Swarm last: one that is revoked, or `operator` itself. Absent when nothing
+    /// was adopted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_operator: Option<Str<OperatorId>>,
     /// The live drivers and observers under `operator` that got the Swarm too.
@@ -42,6 +44,6 @@ pub struct ClosedTransition {
     pub transition_id: Str<TransitionId>,
     pub to: Str<Authority>,
     pub phase: Str<TransitionPhase>,
-    /// The `operation_id` of the `swarm.mode.begin` that opened it.
+    /// The `operation_id` of the `paseo.swarm.mode.begin` that opened it.
     pub operation_id: Str<OperationId>,
 }

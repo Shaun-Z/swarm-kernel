@@ -1,0 +1,581 @@
+{
+  "id": "attach-limit",
+  "spec_section": "15.4",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.4 and \u00a78 (Lead #160): a Swarm holds at most 16 driver attachment records, attached or not, counted from the store. A closed attachment's record still counts and the limit holds after a restart, so a 17th principal gets busy; a principal that already has a record may always reattach. (Revocation of a principal frees its record: H1-2g.)",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 2,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "pool": "claude"
+          }
+        ],
+        "concurrency": {
+          "pools": {
+            "claude": 1
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "d00": {
+          "kind": "driver",
+          "id": "drv_0023456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d01": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d02": {
+          "kind": "driver",
+          "id": "drv_0223456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d03": {
+          "kind": "driver",
+          "id": "drv_0323456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d04": {
+          "kind": "driver",
+          "id": "drv_0423456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d05": {
+          "kind": "driver",
+          "id": "drv_0523456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d06": {
+          "kind": "driver",
+          "id": "drv_0623456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d07": {
+          "kind": "driver",
+          "id": "drv_0723456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d08": {
+          "kind": "driver",
+          "id": "drv_0823456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d09": {
+          "kind": "driver",
+          "id": "drv_0923456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d10": {
+          "kind": "driver",
+          "id": "drv_1023456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d11": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d12": {
+          "kind": "driver",
+          "id": "drv_1223456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d13": {
+          "kind": "driver",
+          "id": "drv_1323456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d14": {
+          "kind": "driver",
+          "id": "drv_1423456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d15": {
+          "kind": "driver",
+          "id": "drv_1523456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "d16": {
+          "kind": "driver",
+          "id": "drv_1623456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      }
+    },
+    "steps": [
+      {
+        "name": "a00",
+        "connection": "c00",
+        "caller": "d00",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a00"
+        }
+      },
+      {
+        "name": "a01",
+        "connection": "c01",
+        "caller": "d01",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a01"
+        }
+      },
+      {
+        "name": "a02",
+        "connection": "c02",
+        "caller": "d02",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a02"
+        }
+      },
+      {
+        "name": "a03",
+        "connection": "c03",
+        "caller": "d03",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a03"
+        }
+      },
+      {
+        "name": "a04",
+        "connection": "c04",
+        "caller": "d04",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a04"
+        }
+      },
+      {
+        "name": "a05",
+        "connection": "c05",
+        "caller": "d05",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a05"
+        }
+      },
+      {
+        "name": "a06",
+        "connection": "c06",
+        "caller": "d06",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a06"
+        }
+      },
+      {
+        "name": "a07",
+        "connection": "c07",
+        "caller": "d07",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a07"
+        }
+      },
+      {
+        "name": "a08",
+        "connection": "c08",
+        "caller": "d08",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a08"
+        }
+      },
+      {
+        "name": "a09",
+        "connection": "c09",
+        "caller": "d09",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a09"
+        }
+      },
+      {
+        "name": "a10",
+        "connection": "c10",
+        "caller": "d10",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a10"
+        }
+      },
+      {
+        "name": "a11",
+        "connection": "c11",
+        "caller": "d11",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a11"
+        }
+      },
+      {
+        "name": "a12",
+        "connection": "c12",
+        "caller": "d12",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a12"
+        }
+      },
+      {
+        "name": "a13",
+        "connection": "c13",
+        "caller": "d13",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a13"
+        }
+      },
+      {
+        "name": "a14",
+        "connection": "c14",
+        "caller": "d14",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a14"
+        }
+      },
+      {
+        "name": "a15",
+        "connection": "c15",
+        "caller": "d15",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-a15"
+        }
+      },
+      {
+        "name": "new_full",
+        "connection": "c16",
+        "caller": "d16",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-new_full"
+        }
+      },
+      {
+        "name": "close_d00",
+        "close": "c00"
+      },
+      {
+        "name": "new_after_close",
+        "connection": "c16",
+        "caller": "d16",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-new-2"
+        }
+      },
+      {
+        "name": "reattach_closed",
+        "connection": "c00b",
+        "caller": "d00",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-reattach_closed"
+        }
+      },
+      {
+        "name": "restart",
+        "restart": true
+      },
+      {
+        "name": "new_after_restart",
+        "connection": "c16b",
+        "caller": "d16",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-new-3"
+        }
+      },
+      {
+        "name": "reattach_after_restart",
+        "connection": "c05b",
+        "caller": "d05",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "op-reattach_after_restart"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "a15",
+        "result_has": [
+          "driver_epoch"
+        ]
+      },
+      {
+        "name": "new_full",
+        "error_code": "busy"
+      },
+      {
+        "name": "new_after_close",
+        "error_code": "busy"
+      },
+      {
+        "name": "reattach_closed",
+        "result_has": [
+          "driver_epoch"
+        ]
+      },
+      {
+        "name": "new_after_restart",
+        "error_code": "busy"
+      },
+      {
+        "name": "reattach_after_restart",
+        "result_has": [
+          "driver_epoch"
+        ]
+      }
+    ],
+    "attachments": {
+      "swarm_0123456789ABCDEFGHJKMNPQRS": {
+        "drv_1623456789ABCDEFGHJKMNPQRS": null,
+        "drv_0023456789ABCDEFGHJKMNPQRS": {
+          "attach_epoch": 17,
+          "worker_generation": 1,
+          "kinds": [
+            "paseo"
+          ]
+        },
+        "drv_0523456789ABCDEFGHJKMNPQRS": {
+          "attach_epoch": 18,
+          "worker_generation": 1,
+          "kinds": [
+            "paseo"
+          ]
+        }
+      }
+    },
+    "audit_counts": {
+      "driver.attached": 18
+    }
+  }
+}

@@ -8,9 +8,14 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_core::lineage::{IntentState, LifecycleStore as _};
+    use swarm_kernel_server::Event;
+    use swarm_kernel_server::caller::{Caller, ConnectionId};
+    use swarm_kernel_store::{SqliteStore, points};
+    use swarm_kernel_testkit::backend::FixtureStore;
+    use swarm_kernel_testkit::harness::Harness;
     use swarm_kernel_testkit::store::MemoryStore;
-    use swarm_kernel_testkit::vectors::{Vector, Verdict, run_with};
+    use swarm_kernel_testkit::vectors::{Vector, Verdict, authority_harness, run_with};
 
     const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
@@ -24,6 +29,8 @@ mod tests {
     const I2: &str = "int_2123456789ABCDEFGHJKMNPQRS";
     const I3: &str = "int_3123456789ABCDEFGHJKMNPQRS";
     const I4: &str = "int_4123456789ABCDEFGHJKMNPQRS";
+    const D1: &str = "dlv_0123456789ABCDEFGHJKMNPQRS";
+    const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
     const UNKNOWN: &str = "int_7123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
 
@@ -57,19 +64,19 @@ mod tests {
                 "capabilities": capabilities})
         };
         json!({
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "worker", "grants": [
                     {"capability": "team.message", "scope": "*"}]}],
                 "members": [
-                    {"member_id": "lead", "role_id": "worker", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
-                    {"member_id": "bob", "role_id": "worker", "provider": "codex"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
+                    {"member_id": "lead", "role_id": "worker", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "pool": "codex"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "driver_a": driver(DRV_A, &["ack", "lifecycle"]),
-                "driver_b": driver(DRV_B, &["ack", "lifecycle"]),
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
+                "driver_a": driver(DRV_A, &["ack", "lifecycle", "ext.paseo"]),
+                "driver_b": driver(DRV_B, &["ack", "lifecycle", "ext.paseo"]),
                 "driver_plain": driver(DRV_PLAIN, &["ack"])},
             "passphrases": ["operator"],
             "sessions": [
@@ -124,7 +131,7 @@ mod tests {
     /// The `generation`-th attach; a repeated generation is the same worker's reconnect.
     fn attach(name: &str, conn: &str, who: &str, generation: u64) -> Value {
         let params = json!({"swarm_id": SWARM, "worker_generation": generation,
-            "expected_mode_revision": 1, "operation_id": format!("op-{name}")});
+            "binding_kinds": ["paseo"], "operation_id": format!("op-{name}")});
         step(name, conn, who, "driver.attach", params)
     }
 
@@ -188,6 +195,374 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A message to `bob` and an `archive` of `alice`, both of a lease that is over, and what
+    /// the driver knows about them.
+    fn message_and_archive<S: FixtureStore>() -> (Harness<S>, Caller, Value) {
+        let mut f = fixture(json!([leased(I1, "archive", "uncertain")]));
+        let message = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1});
+        f["messages"] = json!([{"message_id": message, "from_member_id": "lead",
+            "to_member_id": "bob", "thread_id": "t", "summary": "s", "body": "b",
+            "admitted_at_utc_ms": NOW}]);
+        f["deliveries"] = json!([{"delivery_id": D1, "message_id": message,
+            "state": "uncertain", "outcome_unknown": true, "lease_epoch": 1, "lease_open": true,
+            "lease_holder": "driver_a", "expires_at_utc_ms": NOW + 1_800_000}]);
+        let mut h = authority_harness::<S>(&f).unwrap();
+        let driver = h.caller("driver_a").unwrap().on(ConnectionId(1));
+        let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
+            "operation_id": "attach"});
+        assert!(h.call(&driver, "driver.attach", &p).ok().is_some());
+        let p = json!({"sessions": [],
+            "deliveries": [{"delivery_id": D1, "lease_epoch": 1, "evidence": "handed_off"}],
+            "intents": [{"intent_id": I1, "lease_epoch": 1, "evidence": "done"}]});
+        (h, driver, p)
+    }
+
+    /// The repeat gets the whole answer.
+    fn is_answered<S: FixtureStore>(h: &mut Harness<S>, driver: &Caller, p: &Value) {
+        let r = h.call(driver, "driver.reconcile", p);
+        let r = r.ok().unwrap_or_else(|| panic!("{r:?}"));
+        let handed = json!([{"delivery_id": D1, "state": "handed_off", "outcome_unknown": true}]);
+        assert_eq!(r["resolved"], handed);
+        let intent = h.service.store().intent(&I1.parse().unwrap()).unwrap();
+        assert_eq!(intent.unwrap().state, IntentState::Done);
+    }
+
+    /// The answer names only what the call changed. So a call that fails has stored nothing:
+    /// otherwise its repeat could not name the delivery.
+    #[test]
+    fn a_call_that_fails_stores_none_of_its_evidence() {
+        fn body<S: FixtureStore>() {
+            let (mut h, driver, p) = message_and_archive::<S>();
+            let before = h.service.store().snapshot_text();
+            h.faults.arm(points::LIFECYCLE, 1);
+            let r = h.call(&driver, "driver.reconcile", &p);
+            assert_eq!(r.code(), Some("internal"));
+            assert!(r.events.is_empty(), "{:?}", r.events);
+            assert_eq!(h.service.store().snapshot_text(), before);
+            is_answered(&mut h, &driver, &p);
+        }
+        body::<MemoryStore>();
+        body::<SqliteStore>();
+    }
+
+    /// The commit itself fails, after every write of the call was made. Nobody hears of a change,
+    /// and what was leased still lapses at its time.
+    #[test]
+    fn a_commit_that_fails_leaves_no_trace() {
+        fn body<S: FixtureStore>() {
+            let mut h = authority_harness::<S>(&fixture(json!([intent(I1, "archive")]))).unwrap();
+            let driver = h.caller("driver_a").unwrap().on(ConnectionId(1));
+            let mut ask = |method: &str, p: Value| {
+                let r = h.call(&driver, method, &p);
+                Value::Object(r.ok().unwrap_or_else(|| panic!("{method} {r:?}")).clone())
+            };
+            ask(
+                "driver.attach",
+                json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
+                    "operation_id": "attach"}),
+            );
+            let mut sent = Vec::new();
+            // The first one is stranded when the session of `alice` ends.
+            for to in ["alice", "bob"] {
+                let from = json!({"session_id": LEAD, "epoch": 1});
+                let p = json!({"swarm_id": SWARM, "from": from, "to": to, "thread_id": "t",
+                    "summary": "s", "body": "b", "idempotency_key": to});
+                sent.push(ask("message.send", p)["delivery_id"].clone());
+            }
+            let leases = ask("driver.lease", json!({"max": 2}));
+            assert_eq!(leases["leases"].as_array().unwrap().len(), 2);
+            let to_bob = &sent[1];
+            ask("driver.intents", json!({"swarm_id": SWARM}));
+            let p = json!({"sessions": [],
+                "deliveries": [{"delivery_id": to_bob, "lease_epoch": 1,
+                    "evidence": "handed_off"}],
+                "intents": [{"intent_id": I1, "lease_epoch": 1, "evidence": "done"}]});
+            let before = h.service.store().snapshot_text();
+            h.faults.arm(points::HELD_COMMIT, 1);
+            let r = h.call(&driver, "driver.reconcile", &p);
+            assert_eq!(r.code(), Some("internal"));
+            // A hint to look for work may come: it says nothing.
+            let hint = |e: &Event| matches!(e, Event::LifecycleAvailable { .. });
+            assert!(r.events.iter().all(hint), "{:?}", r.events);
+            assert_eq!(h.service.store().snapshot_text(), before);
+            h.clock.advance(120_000);
+            h.tick().unwrap();
+            let state = |h: &Harness<S>| {
+                let intent = h.service.store().intent(&I1.parse().unwrap()).unwrap();
+                intent.unwrap().state
+            };
+            assert_eq!(state(&h), IntentState::Uncertain);
+            let r = h.call(&driver, "driver.reconcile", &p);
+            let told = r.ok().unwrap_or_else(|| panic!("{r:?}"));
+            assert_eq!(told["resolved"][0]["delivery_id"], *to_bob);
+            assert_eq!(state(&h), IntentState::Done);
+        }
+        body::<MemoryStore>();
+        body::<SqliteStore>();
+    }
+
+    /// What a driver says of its sessions counts with the rest of its call, or not at all.
+    #[test]
+    fn a_failed_call_says_nothing_of_a_session() {
+        fn body<S: FixtureStore>() {
+            let (mut h, driver, mut p) = message_and_archive::<S>();
+            let operator = h.caller("operator").unwrap();
+            let bob = |h: &mut Harness<S>| {
+                let r = h.call(&operator, "swarm.status", &json!({"swarm_id": SWARM}));
+                let r = r.ok().unwrap_or_else(|| panic!("{r:?}"));
+                let members = r["members"].as_array().unwrap();
+                let bob = members.iter().find(|m| m["member_id"] == "bob");
+                bob.unwrap()["occupancy"].clone()
+            };
+            let report =
+                |state: &str| json!([{"session": {"session_id": BOB, "epoch": 1}, "state": state}]);
+            let unknown = bob(&mut h);
+            p["sessions"] = report("running");
+            for fault in [points::LIFECYCLE, points::HELD_COMMIT] {
+                h.faults.arm(fault, 1);
+                let r = h.call(&driver, "driver.reconcile", &p);
+                assert_eq!(r.code(), Some("internal"));
+                assert_eq!(bob(&mut h), unknown);
+            }
+            is_answered(&mut h, &driver, &p);
+            assert_eq!(bob(&mut h), "running");
+        }
+        body::<MemoryStore>();
+        body::<SqliteStore>();
+    }
+
+    /// A stranded delivery past its deadline expires first (SPEC §15.9), inside the call. When the
+    /// commit fails, this end is not stored either, and no `message.state` goes out for it.
+    #[test]
+    fn a_deadline_met_in_a_failed_call_is_not_told() {
+        fn body<S: FixtureStore>() {
+            let id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1});
+            let mut f = fixture(json!([leased(I1, "archive", "uncertain")]));
+            f["messages"] = json!([{"message_id": id, "from_member_id": "lead",
+                "to_member_id": "bob", "thread_id": "t", "summary": "s", "body": "b",
+                "admitted_at_utc_ms": NOW}]);
+            f["deliveries"] = json!([{"delivery_id": D1, "message_id": id, "state": "uncertain",
+                "outcome_unknown": true, "stranded": true, "lease_epoch": 1, "lease_open": true,
+                "lease_holder": "driver_a", "expires_at_utc_ms": NOW + 5}]);
+            let mut h = authority_harness::<S>(&f).unwrap();
+            let driver = h.caller("driver_a").unwrap().on(ConnectionId(1));
+            let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
+                "operation_id": "attach"});
+            assert!(h.call(&driver, "driver.attach", &p).ok().is_some());
+            h.clock.advance(10);
+            let p = json!({"sessions": [],
+                "deliveries": [{"delivery_id": D1, "lease_epoch": 1, "evidence": "handed_off"}],
+                "intents": [{"intent_id": I1, "lease_epoch": 1, "evidence": "done"}]});
+            let before = h.service.store().snapshot_text();
+            h.faults.arm(points::HELD_COMMIT, 1);
+            let r = h.call(&driver, "driver.reconcile", &p);
+            assert_eq!(r.code(), Some("internal"));
+            assert_eq!(h.service.store().snapshot_text(), before);
+            let told = |e: &&Event| matches!(e, Event::MessageState { .. });
+            assert_eq!(r.events.iter().filter(told).count(), 0, "{:?}", r.events);
+            let r = h.call(&driver, "driver.reconcile", &p);
+            assert!(r.ok().is_some(), "{r:?}");
+            assert_eq!(r.events.iter().filter(told).count(), 1, "{:?}", r.events);
+        }
+        body::<MemoryStore>();
+        body::<SqliteStore>();
+    }
+
+    /// How long the largest call holds the write lock, which is about as long as it takes:
+    /// 1,024 deliveries and 1,024 intents. The intents are of one Swarm, or the 256 members of
+    /// one lose their session, or they are spread over many Swarms.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure() {
+        const LETTERS: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        let name = |kind: &str, n: usize| {
+            let digit = |by: usize| char::from(LETTERS[n / by % 32]);
+            let (a, b, c) = (digit(1024), digit(32), digit(1));
+            format!("{kind}_{a}{b}{c}3456789ABCDEFGHJKMNPQRS")
+        };
+        for (shape, many) in [
+            ("one Swarm", 1),
+            ("256 members end", 1),
+            ("64 Swarms", 64),
+            ("256 Swarms", 256),
+        ] {
+            let ends = shape == "256 members end";
+            let intents = (0..if ends { 256 } else { 1024 }).map(|n| {
+                let mut i = leased(&name("int", n), "cleanup", "uncertain");
+                if ends {
+                    i = leased(&name("int", n), "archive", "uncertain");
+                    i["member_id"] = json!(format!("m{n}"));
+                    i["expected_session"] = json!({"session_id": name("sess", n), "epoch": 1});
+                } else if many > 1 {
+                    i["swarm_id"] = json!(name("swarm", n % many));
+                }
+                i
+            });
+            let intents: Vec<Value> = intents.collect();
+            let mut f = fixture(json!(intents));
+            if ends {
+                let ids = || (0..256).map(|n| (format!("m{n}"), name("sess", n)));
+                let member = |m| json!({"member_id": m, "role_id": "worker", "pool": "codex"});
+                f["policy"]["members"] = ids().map(|(m, _)| member(m)).collect();
+                f["policy"]["orchestrator_member_id"] = json!("m0");
+                f["sessions"] = ids()
+                    .map(|(m, s)| json!({"session_id": s, "member_id": m, "driver_id": DRV_A, "epoch": 1}))
+                    .collect();
+            }
+            let swarms: Vec<String> = match many {
+                1 => vec![SWARM.to_owned()],
+                _ => (0..many).map(|n| name("swarm", n)).collect(),
+            };
+            for s in &swarms {
+                f["authority"][s] =
+                    json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
+            }
+            f["principals"]["driver_a"]["scopes"] = json!(swarms);
+            let to = |n: usize| match ends {
+                true => format!("m{}", n % 256),
+                false => "bob".to_owned(),
+            };
+            let id =
+                |n: usize| json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": n + 1});
+            f["messages"] = (0..1024)
+                .map(|n| {
+                    json!({"message_id": id(n), "from_member_id": to(1), "to_member_id": to(n),
+                        "thread_id": "t", "summary": "s", "body": "b", "admitted_at_utc_ms": NOW})
+                })
+                .collect();
+            f["deliveries"] = (0..1024)
+                .map(|n| {
+                    json!({"delivery_id": name("dlv", n), "message_id": id(n),
+                        "state": "uncertain", "outcome_unknown": true, "lease_epoch": 1,
+                        "lease_open": true, "lease_holder": "driver_a",
+                        "expires_at_utc_ms": NOW + 1_800_000})
+                })
+                .collect();
+            let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+            let driver = h.caller("driver_a").unwrap().on(ConnectionId(1));
+            for s in &swarms {
+                let p = json!({"swarm_id": s, "worker_generation": 1, "binding_kinds": ["paseo"],
+                    "operation_id": s});
+                let r = h.call(&driver, "driver.attach", &p);
+                assert!(r.ok().is_some(), "{r:?}");
+            }
+            let count = intents.len();
+            let evidence =
+                |key: &str, id: String, e: &str| json!({key: id, "lease_epoch": 1, "evidence": e});
+            let deliveries =
+                (0..1024).map(|n| evidence("delivery_id", name("dlv", n), "handed_off"));
+            let intents = (0..count).map(|n| evidence("intent_id", name("int", n), "done"));
+            let p = json!({"sessions": [], "deliveries": deliveries.collect::<Vec<_>>(),
+                "intents": intents.collect::<Vec<_>>()});
+            let start = std::time::Instant::now();
+            let r = h.call(&driver, "driver.reconcile", &p);
+            let took = start.elapsed().as_millis();
+            let r = r.ok().unwrap_or_else(|| panic!("{r:?}"));
+            assert_eq!(r["resolved"].as_array().unwrap().len(), 1024, "{shape}");
+            let done = h
+                .service
+                .store()
+                .intent(&name("int", count - 1).parse().unwrap());
+            assert_eq!(done.unwrap().unwrap().state, IntentState::Done, "{shape}");
+            println!("{shape}: {took} ms");
+        }
+    }
+
+    /// The damage of one Swarm is met only while its evidence about intents is stored, after the
+    /// deliveries: the credentials are read last. That Swarm stores nothing about its intent and
+    /// is marked. The delivery and the intent of the other Swarm are stored all the same.
+    #[test]
+    fn damage_met_while_storing_keeps_no_evidence_of_another_swarm() {
+        const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+        for (damaged, sound) in [(SWARM, OTHER), (OTHER, SWARM)] {
+            let of = |swarm: &str| if swarm == SWARM { I1 } else { I2 };
+            let mut second = leased(I2, "cleanup", "uncertain");
+            second["swarm_id"] = json!(OTHER);
+            let mut f = fixture(json!([leased(I1, "cleanup", "uncertain"), second]));
+            f["authority"][OTHER] = f["authority"][SWARM].clone();
+            f["principals"]["driver_a"]["scopes"] = json!([SWARM, OTHER]);
+            let message = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1});
+            f["messages"] = json!([{"message_id": message, "from_member_id": "lead",
+                "to_member_id": "bob", "thread_id": "t", "summary": "s", "body": "b",
+                "admitted_at_utc_ms": NOW}]);
+            f["deliveries"] = json!([{"delivery_id": D1, "message_id": message,
+                "state": "uncertain", "outcome_unknown": true, "lease_epoch": 1,
+                "lease_open": true, "lease_holder": "driver_a",
+                "expires_at_utc_ms": NOW + 1_800_000}]);
+            let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+            let driver = h.caller("driver_a").unwrap().on(ConnectionId(1));
+            for swarm in [SWARM, OTHER] {
+                let p = json!({"swarm_id": swarm, "worker_generation": 1,
+                    "binding_kinds": ["paseo"], "operation_id": swarm});
+                assert!(h.call(&driver, "driver.attach", &p).ok().is_some());
+            }
+            let dir = h.service.store().dir().unwrap().to_owned();
+            let other = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+            // The fixture gives a policy to one Swarm only.
+            let sql = "CREATE TEMP TABLE p AS SELECT * FROM policies; UPDATE p SET swarm_id =
+                'swarm_1123456789ABCDEFGHJKMNPQRS'; INSERT INTO policies SELECT * FROM p";
+            other.execute_batch(sql).unwrap();
+            // A live credential whose member cannot be read.
+            let sql = "INSERT INTO credentials (credential_id, swarm_id, member, session_id, epoch,
+                    ceiling, issued_by, issued_at, expires_at, token_hash, state)
+                VALUES ('cred_0123456789ABCDEFGHJKMNPQRS', ?1, '', ?2, 1, x'5b5d', ?3, 1,
+                    4000000000000, zeroblob(32), 'live')";
+            other.execute(sql, [damaged, BOB, OP]).unwrap();
+            let served =
+                |h: &Harness<SqliteStore>, s: &str| h.service.is_served(&s.parse().unwrap());
+            assert!(served(&h, damaged) && served(&h, sound));
+            let entry = |id| json!({"intent_id": id, "lease_epoch": 1, "evidence": "done"});
+            let p = json!({"sessions": [],
+                "deliveries": [{"delivery_id": D1, "lease_epoch": 1, "evidence": "handed_off"}],
+                "intents": [entry(I1), entry(I2)]});
+            let r = h.call(&driver, "driver.reconcile", &p);
+            let told = r.events.iter();
+            let told = told
+                .filter(|e| matches!(e, Event::MessageState { .. }))
+                .count();
+            // Nothing is sent for a marked Swarm.
+            assert_eq!(told, usize::from(sound == SWARM), "{r:?}");
+            let r = r.ok().unwrap_or_else(|| panic!("{r:?}"));
+            assert_eq!(r["resolved"][0]["state"], "handed_off");
+            assert!(!served(&h, damaged) && served(&h, sound), "{damaged}");
+            // What another process finds in the ledger.
+            let stored = |sql: &str, id: &str| -> String {
+                other.query_row(sql, [id], |r| r.get(0)).unwrap()
+            };
+            let delivery = "SELECT state FROM deliveries WHERE delivery_id = ?1";
+            assert_eq!(stored(delivery, D1), "handed_off");
+            let intent = "SELECT state FROM intents WHERE intent_id = ?1";
+            assert_eq!(stored(intent, of(damaged)), "uncertain");
+            assert_eq!(stored(intent, of(sound)), "done");
+            let lines = "SELECT CAST(count(*) AS TEXT) FROM audit
+                WHERE kind = 'intent.reconcile' AND swarm = ?1";
+            assert_eq!(stored(lines, damaged), "0");
+            assert_eq!(stored(lines, sound), "1");
+        }
+    }
+
+    /// Another process writes before the call or after it, never in between.
+    #[test]
+    fn nobody_writes_between_the_two_kinds_of_evidence() {
+        let (mut h, driver, p) = message_and_archive::<SqliteStore>();
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let other = rusqlite::Connection::open(dir.join("ledger.sqlite3")).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        h.service.store_mut().set_busy_timeout_ms(0).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let r = h.call(&driver, "driver.reconcile", &p);
+        assert_eq!(r.code(), Some("busy"));
+        other.execute_batch("ROLLBACK").unwrap();
+        let tried = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waits = std::sync::Arc::clone(&tried);
+        h.faults.hook(points::LIFECYCLE, move || {
+            let begun = other.execute_batch("BEGIN IMMEDIATE");
+            waits.store(begun.is_err(), std::sync::atomic::Ordering::Relaxed);
+        });
+        is_answered(&mut h, &driver, &p);
+        assert!(tried.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
@@ -349,12 +724,14 @@ mod tests {
                 evidence("reconcile", "x", "driver_a", &right)
             ]),
         );
+        // Superseded by the same principal's attach on another connection (SPEC §15.4:
+        // another principal's attach supersedes nothing).
         ignored(
             "superseded",
             &f,
             json!([
                 attach("attach", "w", "driver_a", 1),
-                attach("takeover", "x", "driver_b", 2),
+                attach("takeover", "x", "driver_a", 2),
                 evidence("reconcile", "w", "driver_a", &right)
             ]),
         );
@@ -407,17 +784,14 @@ mod tests {
     fn a_retry_closes_the_old_lease() {
         let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
             "operation_id": "op-retry"});
-        let mut f = fixture(json!([leased(I1, "archive", "uncertain")]));
-        f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "intent.resolve", "operation_id": "op-retry",
-            "request": {"method": "intent.resolve", "params": retry}}]);
+        let f = fixture(json!([leased(I1, "archive", "uncertain")]));
         let old = [(I1, 1, "done")];
         run(
             "retry",
             &f,
             &json!([
                 attach("attach", "w", "driver_a", 1),
-                {"name": "retry", "caller": "operator", "method": "intent.resolve", "params": retry},
+                {"name": "retry", "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": retry},
                 evidence("e1", "w", "driver_a", &old),
                 list("pending"),
                 lease("lease", "w", "driver_a"),
@@ -448,7 +822,7 @@ mod tests {
     fn a_report_or_bind_after_a_reconnect_is_too_late() {
         let report = json!({"intent_id": I1, "lease_epoch": 1, "outcome": {"kind": "done"}});
         let bind = json!({"swarm_id": SWARM, "member_id": "bob", "intent_id": I2,
-            "binding": {"kind": "paseo", "agent_id": "agent-bob"},
+            "binding": {"kind": "paseo", "handle": "agent-bob"},
             "operation_id": "op-bind"});
         run(
             "late report and bind",
@@ -507,36 +881,59 @@ mod tests {
         );
     }
 
-    /// The new Driver principal settles what it inherits, whether the kernel restarted
-    /// or the old Driver was superseded.
+    /// After a restart the intent stays pinned to the principal that leased it (SPEC
+    /// §15.8 "Unknown outcomes never cross domains", which replaces §14.7's "the
+    /// attached Driver settles what it inherits"): another principal that attaches
+    /// has its evidence ignored, and the pinned principal settles it on its return.
     #[test]
-    fn another_driver_settles_what_it_inherits() {
-        for (name, change) in [
-            ("superseded", json!([])),
-            ("restarted", json!([{"name": "restart", "restart": true}])),
-        ] {
-            let mut steps = vec![
+    fn only_the_pinned_driver_settles_after_a_restart() {
+        run(
+            "restarted",
+            &fixture(json!([intent(I1, "archive")])),
+            &json!([
                 attach("attach", "w", "driver_a", 1),
                 lease("lease", "w", "driver_a"),
-            ];
-            steps.extend(change.as_array().unwrap().iter().cloned());
-            steps.extend([
+                {"name": "restart", "restart": true},
                 attach("takeover", "x", "driver_b", 2),
                 evidence("reconcile", "x", "driver_b", &[(I1, 1, "done")]),
-            ]);
-            run(
-                name,
-                &fixture(json!([intent(I1, "archive")])),
-                &json!(steps),
-                &json!({
-                    "step_expectations": [
-                        {"name": "lease", "result_fields": {"intents.0.intent_id": I1}},
-                        {"name": "takeover", "result_fields": {"driver_epoch": 2}}],
-                    "intent_counts": {"done": 1},
-                    "audit_counts": {"intent.lapsed": 1, "intent.reconcile": 1}
-                }),
-            );
-        }
+                attach("back", "w2", "driver_a", 1),
+                evidence("settles", "w2", "driver_a", &[(I1, 1, "done")])
+            ]),
+            &json!({
+                "step_expectations": [
+                    {"name": "lease", "result_fields": {"intents.0.intent_id": I1}},
+                    {"name": "takeover", "result_fields": {"driver_epoch": 2}},
+                    {"name": "reconcile", "result": {"resolved": [], "stale_sessions": []}}],
+                "intent_counts": {"done": 1},
+                "audit_counts": {"intent.lapsed": 1, "intent.reconcile": 1}
+            }),
+        );
+    }
+
+    /// Another driver's attach never touches this driver's attachment or leases (SPEC
+    /// §15.4 "Fencing per driver"): the lease stays, the other driver's evidence for
+    /// it is ignored, and the leasing driver's settles it.
+    #[test]
+    fn another_drivers_attach_leaves_the_intent_lease_alone() {
+        run(
+            "another driver attached",
+            &fixture(json!([intent(I1, "archive")])),
+            &json!([
+                attach("attach", "w", "driver_a", 1),
+                lease("lease", "w", "driver_a"),
+                attach("other", "x", "driver_b", 2),
+                evidence("ignored", "x", "driver_b", &[(I1, 1, "done")]),
+                evidence("settles", "w", "driver_a", &[(I1, 1, "done")])
+            ]),
+            &json!({
+                "step_expectations": [
+                    {"name": "lease", "result_fields": {"intents.0.intent_id": I1}},
+                    {"name": "other", "result_fields": {"driver_epoch": 2}},
+                    {"name": "ignored", "result": {"resolved": [], "stale_sessions": []}}],
+                "intent_counts": {"done": 1},
+                "audit_counts": {"intent.lapsed": 0, "intent.reconcile": 1}
+            }),
+        );
     }
 
     /// During `draining_out` the evidence settles a frozen intent too: the manifest shows
@@ -546,8 +943,7 @@ mod tests {
     fn evidence_settles_during_a_drain_and_the_hand_back_follows() {
         let begin = json!({"swarm_id": SWARM, "operation_id": "op-b", "to": "native",
             "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 1, "drain_timeout_ms": 60_000,
+            "drain_timeout_ms": 60_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let mut f = fixture(json!([
@@ -555,8 +951,8 @@ mod tests {
             leased(I2, "publish", "uncertain")
         ]));
         f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
-            "request": {"method": "swarm.mode.begin", "params": begin}}]);
+            "method": "paseo.swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
+            "request": {"method": "paseo.swarm.mode.begin", "params": begin}}]);
         let of_transition = |name: &str, method: &str, params: Value| {
             let params = with(
                 params,
@@ -570,13 +966,13 @@ mod tests {
             &json!([
                 attach("attach", "w", "driver_a", 1),
                 lease("lease", "w", "driver_a"),
-                {"name": "b", "caller": "operator", "method": "swarm.mode.begin", "params": begin},
+                {"name": "b", "caller": "operator", "method": "paseo.swarm.mode.begin", "params": begin},
                 {"name": "lost", "close": "w"},
                 attach("again", "w", "driver_a", 1),
                 evidence("reconcile", "w", "driver_a", &[(I1, 1, "done"), (I2, 1, "refused")]),
-                of_transition("manifest", "swarm.mode.manifest", json!({"swarm_id": SWARM})),
-                of_transition("c", "swarm.mode.commit", json!({"operation_id": "op-c"})),
-                {"name": "handback", "caller": "operator", "method": "swarm.handback.get",
+                of_transition("manifest", "paseo.swarm.mode.manifest", json!({"swarm_id": SWARM})),
+                of_transition("c", "paseo.swarm.mode.commit", json!({"operation_id": "op-c"})),
+                {"name": "handback", "caller": "operator", "method": "paseo.swarm.handback.get",
                     "params": {"swarm_id": SWARM, "part": "intents",
                         "use_results": {"handback_id": "c.handback_id"}}}
             ]),
@@ -617,12 +1013,18 @@ mod tests {
     fn check_refusal(name: &str, intent: Value, refuse: &[Value; 2], want: bool) {
         let key = intent["replay_key"].clone();
         let epoch = intent["lease_epoch"].clone();
+        // The `cleanup` of an intent of the extension is marked as its work (SPEC §15.12).
+        let origin = if intent["kind"] == "rebind" {
+            "placement"
+        } else {
+            "superseded"
+        };
         let mut lists = json!({"name": "after", "result_fields": {
             "intents.0.state": "failed", "intents.0.lease_epoch": epoch}});
         let mut lease_fields = json!({"name": "lease", "result": {"intents": []}});
         if want {
             lists["result_fields"] = json!({"intents.0.kind": "cleanup",
-                "intents.0.state": "pending", "intents.0.origin": "superseded",
+                "intents.0.state": "pending", "intents.0.origin": origin,
                 "intents.0.outcome_unknown": false, "intents.0.lease_epoch": 0,
                 "intents.0.replay_key": key, "intents.1.state": "failed",
                 "intents.1.lease_epoch": epoch});
@@ -715,18 +1117,15 @@ mod tests {
     fn a_refusal_after_an_operator_retry_cleans_up_the_first_attempt() {
         let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
             "operation_id": "op-retry"});
-        let mut f = fixture(json!([
+        let f = fixture(json!([
             intent(I1, "reset"),
             with(
                 intent(I2, "create"),
                 json!({"member_id": "bob", "depends_on": [I1]})
             )
         ]));
-        f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "intent.resolve", "operation_id": "op-retry",
-            "request": {"method": "intent.resolve", "params": retry}}]);
         let bind = json!({"swarm_id": SWARM, "member_id": "alice", "intent_id": I1,
-            "binding": {"kind": "paseo", "agent_id": "agent-late"}, "operation_id": "op-late"});
+            "binding": {"kind": "paseo", "handle": "agent-late"}, "operation_id": "op-late"});
         let cleaned = json!({"lease_epoch": 1, "outcome": {"kind": "done"},
             "use_results": {"intent_id": "cleanup.intents.0.intent_id"}});
         run(
@@ -737,7 +1136,7 @@ mod tests {
                 lease("first", "w", "driver_a"),
                 {"name": "lost", "close": "w"},
                 attach("again", "w", "driver_a", 1),
-                {"name": "retry", "caller": "operator", "method": "intent.resolve", "params": retry},
+                {"name": "retry", "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": retry},
                 lease("second", "w", "driver_a"),
                 refusal("refused", I1, 2),
                 step("late", "w", "driver_a", "session.bind", bind),
@@ -792,7 +1191,7 @@ mod tests {
         ] {
             let mut f = fixture(json!([intent(I1, "reset")]));
             f["principals"]["driver_a"]["capabilities"] =
-                json!(["ack", "lifecycle", "idempotent_lifecycle"]);
+                json!(["ack", "lifecycle", "idempotent_lifecycle", "ext.paseo"]);
             let mut steps = vec![
                 attach("attach", "w", "driver_a", 1),
                 lease("first", "w", "driver_a"),
@@ -829,8 +1228,13 @@ mod tests {
         ]));
         let entries = [(I1, 2, "refused"), (I2, 2, "refused")];
         let pair = |kind: &str| {
+            let origin = if kind == "rebind" {
+                "placement"
+            } else {
+                "superseded"
+            };
             json!([{"kind": kind, "state": "failed"},
-                {"kind": "cleanup", "state": "pending", "origin": "superseded"}])
+                {"kind": "cleanup", "state": "pending", "origin": origin}])
         };
         run(
             "two refusals",
@@ -848,10 +1252,7 @@ mod tests {
         let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
             "operation_id": "op-retry"});
         for by_report in [true, false] {
-            let mut f = fixture(json!([leased(I1, "reset", "uncertain")]));
-            f["grants"] = json!([{"operator": "operator", "kind": "operation",
-                "method": "intent.resolve", "operation_id": "op-retry",
-                "request": {"method": "intent.resolve", "params": retry}}]);
+            let f = fixture(json!([leased(I1, "reset", "uncertain")]));
             let refuse = |name: &str| {
                 if by_report {
                     refusal(name, I1, 2)
@@ -864,7 +1265,7 @@ mod tests {
                 &f,
                 &json!([
                     attach("attach", "w", "driver_a", 1),
-                    {"name": "retry", "caller": "operator", "method": "intent.resolve",
+                    {"name": "retry", "caller": "operator", "approve": "operator", "method": "intent.resolve",
                         "params": retry},
                     lease("lease", "w", "driver_a"),
                     with(refuse("failed"), json!({"fail_point": "store.lifecycle.commit"})),
@@ -896,7 +1297,7 @@ mod tests {
             json!({"member_id": "kid", "generation": 1, "origin": "spawn"})
         )]));
         f["lineage"] = json!([{"member_id": "kid", "parent_member_id": "lead",
-            "provider": "codex", "state": "admitted"}]);
+            "pool": "codex", "state": "admitted"}]);
         run(
             "never bound",
             &f,
@@ -919,27 +1320,26 @@ mod tests {
     fn a_cleanup_issued_during_a_drain_is_handed_back() {
         let begin = json!({"swarm_id": SWARM, "operation_id": "op-b", "to": "native",
             "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 1, "drain_timeout_ms": 60_000,
+            "drain_timeout_ms": 60_000,
             "host": {"control_revision": 7, "worker_ref": "worker-1",
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let mut f = fixture(json!([leased_again(I1, "reset", "uncertain", true)]));
         f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
-            "request": {"method": "swarm.mode.begin", "params": begin}}]);
+            "method": "paseo.swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
+            "request": {"method": "paseo.swarm.mode.begin", "params": begin}}]);
         let key = format!("rk-{I1}");
         run(
             "drain",
             &f,
             &json!([
                 attach("attach", "w", "driver_a", 1),
-                {"name": "b", "caller": "operator", "method": "swarm.mode.begin", "params": begin},
+                {"name": "b", "caller": "operator", "method": "paseo.swarm.mode.begin", "params": begin},
                 evidence("refused", "w", "driver_a", &[(I1, 2, "refused")]),
                 lease("lease", "w", "driver_a"),
-                {"name": "c", "caller": "operator", "method": "swarm.mode.commit",
+                {"name": "c", "caller": "operator", "method": "paseo.swarm.mode.commit",
                     "params": {"operation_id": "op-c",
                         "use_results": {"transition_id": "b.transition_id"}}},
-                {"name": "handback", "caller": "operator", "method": "swarm.handback.get",
+                {"name": "handback", "caller": "operator", "method": "paseo.swarm.handback.get",
                     "params": {"swarm_id": SWARM, "part": "intents",
                         "use_results": {"handback_id": "c.handback_id"}}}
             ]),

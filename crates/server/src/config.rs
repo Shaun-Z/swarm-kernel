@@ -9,8 +9,6 @@ pub struct Config {
     pub node_id: NodeId,
     /// Monotonic lease lifetime (SPEC §7.1 `driver.lease`).
     pub lease_ttl_ms: u64,
-    /// Restart grace period from service start (SPEC §8).
-    pub restart_grace_ms: u64,
     /// Queue caps for admission (SPEC §7.1 `message.send` rule 6).
     pub queue: QueueLimits,
     /// `retry_after_ms` sent with `busy`.
@@ -67,14 +65,12 @@ impl ShadowLimits {
 
 impl Config {
     pub const DEFAULT_LEASE_TTL_MS: u64 = 120_000;
-    pub const DEFAULT_RESTART_GRACE_MS: u64 = 60_000;
 
     /// SPEC defaults where SPEC defines them; queue caps are kernel defaults.
     pub const fn new(node_id: NodeId) -> Self {
         Self {
             node_id,
             lease_ttl_ms: Self::DEFAULT_LEASE_TTL_MS,
-            restart_grace_ms: Self::DEFAULT_RESTART_GRACE_MS,
             queue: QueueLimits {
                 per_sender: 256,
                 per_recipient: 256,

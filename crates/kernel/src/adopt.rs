@@ -19,9 +19,13 @@ pub const COMMAND: &str = "swarm adopt";
 /// JSON-encoded, so no control character reaches the terminal.
 pub fn summary(v: &AdoptView) -> String {
     let quoted = |s: &str| Value::String(s.to_owned()).to_string();
-    let previous = v
-        .previous_operator
-        .map_or_else(|| "unknown".to_owned(), |p| format!("{p} (revoked)"));
+    // `adopt_check` found it to be one of the two.
+    let last = v.previous_operator;
+    let previous = if last == v.operator {
+        "the same operator, which has lost its grant".to_owned()
+    } else {
+        format!("{last} (revoked)")
+    };
     let granted: Vec<String> = v.granted.iter().map(ToString::to_string).collect();
     let granted = if granted.is_empty() {
         "none (create them under this operator before or after)".to_owned()
@@ -41,7 +45,7 @@ pub fn summary(v: &AdoptView) -> String {
         },
     );
     let title = v.team_title.as_deref().unwrap_or(v.swarm.team_id.as_str());
-    [
+    operator::shown(&[
         "Give this Swarm to another operator (the kernel is stopped)?".to_owned(),
         format!("  swarm_id:              {}", v.swarm.swarm_id),
         format!("  team:                  {}", quoted(title)),
@@ -60,8 +64,7 @@ pub fn summary(v: &AdoptView) -> String {
          earlier operator's driver."
             .to_owned(),
         String::new(),
-    ]
-    .join("\n")
+    ])
 }
 
 /// `swarm adopt` steps after the lock and the store: the checks, then the summary,
@@ -72,7 +75,7 @@ pub fn adopt<S: Store, T: Terminal>(
     t: &mut T,
     operator: OperatorId,
     swarm: &SwarmId,
-    now: WallMs,
+    now: &dyn Fn() -> WallMs,
 ) -> Result<AdoptRecord, String> {
     let view = match service
         .adopt_check(operator, swarm)
@@ -82,7 +85,7 @@ pub fn adopt<S: Store, T: Terminal>(
         AdoptCheck::Proceed(view) => *view,
     };
     t.show(&summary(&view)).map_err(|e| e.to_string())?;
-    operator::verify(
+    let by = operator::verify(
         service.store_mut(),
         t,
         &operator,
@@ -90,5 +93,5 @@ pub fn adopt<S: Store, T: Terminal>(
         COMMAND,
         now,
     )?;
-    service.adopt(&view).map_err(|e| kernel_err(&e))
+    service.adopt(&view, by).map_err(|e| kernel_err(&e))
 }

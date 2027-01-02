@@ -10,10 +10,9 @@ mod tests {
     use swarm_kernel_core::lineage::Intent;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{AuthorityStore, Clock, PrincipalRef, WallMs};
-    use swarm_kernel_proto::authority::manifest_digest;
     use swarm_kernel_proto::canonical::request_digest_bytes;
-    use swarm_kernel_proto::handback::DOWNGRADE_METHOD;
-    use swarm_kernel_proto::handshake::Version;
+    use swarm_kernel_proto::ext_paseo::handback::DOWNGRADE_METHOD;
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
@@ -54,23 +53,23 @@ mod tests {
     /// A `kernel` Swarm whose configured members `lead` (Orchestrator) and `alice` may
     /// spawn `codex` members, and one driver.
     fn fixture(idempotent: bool) -> Value {
-        let mut capabilities = vec!["ack", "lifecycle"];
+        let mut capabilities = vec!["ack", "lifecycle", "ext.paseo"];
         if idempotent {
             capabilities.push("idempotent_lifecycle");
         }
         json!({
-            "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "policy": {"format": 2, "orchestrator_member_id": "lead",
                 "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
                     {"capability": "team.message", "scope": "*"}]}],
                 "members": [
-                    {"member_id": "lead", "role_id": "boss", "provider": "claude"},
-                    {"member_id": "alice", "role_id": "boss", "provider": "codex"}],
-                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                    {"member_id": "lead", "role_id": "boss", "pool": "claude"},
+                    {"member_id": "alice", "role_id": "boss", "pool": "codex"}],
+                "concurrency": {"pools": {"codex": 4}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
-                    "max_depth": 2, "allowed_providers": ["codex"]}},
+                    "max_depth": 2, "allowed_pools": ["codex"]}},
             "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
             "principals": {
-                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM], "capabilities": ["ext.paseo"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": capabilities}},
             "passphrases": ["operator"],
@@ -84,12 +83,12 @@ mod tests {
     /// Adds `kid`, an `active` member of generation 1 on session `KID`.
     fn with_kid(mut f: Value) -> Value {
         f["lineage"] = json!([{"member_id": "kid", "parent_member_id": "lead",
-            "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1,
+            "pool": "codex", "depth": 1, "state": "active", "activated_epoch": 1,
             "grants": [{"capability": "team.message", "scope": "*"}]}]);
-        f["sessions"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}));
+        f["sessions"].as_array_mut().unwrap().push(
+            json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1,
+                "binding": {"kind": "paseo", "handle": "fixture-agent"}}),
+        );
         f
     }
 
@@ -115,7 +114,7 @@ mod tests {
             "origin": origin, "replay_key": key, "expected_session": kid_session(),
             "expires_at_ms": NOW + QUARTER_HOUR});
         if kind == "archive" {
-            i["binding"] = json!({"kind": "paseo", "agent_id": "fixture-agent"});
+            i["binding"] = json!({"kind": "paseo", "handle": "fixture-agent"});
             i["exempt"] = json!(true);
         }
         i
@@ -153,7 +152,7 @@ mod tests {
 
         /// The whole answer, result or error.
         fn answer(&mut self, caller: &Caller, name: &str, params: &Value) -> Value {
-            let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+            let mut conn = Connection::authenticated(caller.clone());
             let payload = json!({"id": 1, "method": name, "params": params}).to_string();
             let Step::Execute { id, method, params } =
                 conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
@@ -171,7 +170,7 @@ mod tests {
 
         fn operator(&mut self, name: &str, params: &Value) -> Value {
             let caller = self.h.caller("operator").unwrap();
-            let caller = caller.on(ConnectionId(1_000)).at(Version::V0_3);
+            let caller = caller.on(ConnectionId(1_000));
             self.request(&caller, name, params)
         }
 
@@ -182,7 +181,7 @@ mod tests {
 
         fn resolve_is_refused(&mut self, id: &str, reason: &str) {
             let caller = self.h.caller("operator").unwrap();
-            let caller = caller.on(ConnectionId(1_000)).at(Version::V0_3);
+            let caller = caller.on(ConnectionId(1_000));
             let body = self.answer(&caller, "intent.resolve", &retry(id));
             assert_eq!(body["error"]["code"], json!("conflict"), "{body}");
             assert_eq!(body["error"]["data"]["reason"], json!(reason), "{body}");
@@ -190,17 +189,17 @@ mod tests {
 
         fn driver(&mut self, name: &str, params: &Value) -> Value {
             let caller = self.h.caller("driver").unwrap();
-            let caller = caller.on(ConnectionId(self.driver)).at(Version::V0_3);
+            let caller = caller.on(ConnectionId(self.driver));
             self.request(&caller, name, params)
         }
 
         /// The driver connects and attaches.
         fn attach(&mut self) {
             self.driver = self.driver.saturating_add(1);
-            let (n, mode) = (self.driver, self.now().mode);
+            let n = self.driver;
             self.driver(
                 "driver.attach",
-                &json!({"swarm_id": SWARM, "worker_generation": n, "expected_mode_revision": mode,
+                &json!({"swarm_id": SWARM, "worker_generation": n, "binding_kinds": ["paseo"],
                     "operation_id": format!("attach-{n}")}),
             );
         }
@@ -227,7 +226,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             Now {
-                mode: record.mode_revision,
+                mode: record.ext.mode_revision,
                 policy: store.policy(&self.h.swarm).unwrap().unwrap().revision,
                 lineage: record.lineage_revision,
                 placement: record.placement_revision,
@@ -261,6 +260,7 @@ mod tests {
                 request_digest: Some(
                     request_digest_bytes(name, params.as_object().unwrap()).unwrap(),
                 ),
+                facts_digest: Some(self.h.facts_digest(name, params)),
                 issued_at: WallMs(issued),
                 expires_at: WallMs(issued.saturating_add(FIVE_MINUTES)),
                 consumed_at: None,
@@ -273,18 +273,17 @@ mod tests {
             let n = self.now();
             let closed_at = self.h.clock.wall().0;
             let begin = self.operator_granted(
-                "swarm.mode.begin",
+                "paseo.swarm.mode.begin",
                 &json!({"swarm_id": SWARM, "operation_id": "op-out", "to": "native",
                     "native_mode": "off", "expected_mode_revision": n.mode,
-                    "expected_policy_revision": n.policy, "expected_lineage_revision": n.lineage,
-                    "expected_placement_revision": n.placement,
-                    "expected_driver_epoch": n.driver_epoch, "drain_timeout_ms": DRAIN,
+                    "expected_policy_revision": n.policy,
+                    "drain_timeout_ms": DRAIN,
                     "host": {"control_revision": 7, "worker_ref": "worker-1",
                         "barrier": {"closed_at_ms": closed_at, "workers_quiesced": true}}}),
             );
             self.wait(DRAIN);
             self.operator(
-                "swarm.mode.commit",
+                "paseo.swarm.mode.commit",
                 &json!({"transition_id": begin["transition_id"], "operation_id": "op-out-2"}),
             );
         }
@@ -312,21 +311,31 @@ mod tests {
             else {
                 panic!("a replay");
             };
-            self.h
-                .service
-                .offline_downgrade(&request, operator_epoch)
-                .unwrap();
+            swarm_kernel_testkit::harness::offline_downgrade(
+                &mut self.h.service,
+                &request,
+                operator_epoch,
+            )
+            .unwrap();
         }
 
         /// The native path commits the policy with `kid` as a generated member, and the
         /// switch to `kernel` begins with `kid` as its import. Returns the transition.
         fn begin_return(&mut self, policy: &Value) -> Value {
+            self.begin_return_of(policy, &["kid"])
+        }
+
+        /// The same with these generated members, all below `lead`.
+        fn begin_return_of(&mut self, policy: &Value, import: &[&str]) -> Value {
             let resulting: PolicyWire = serde_json::from_value(policy.clone()).unwrap();
             let mut generated = policy.clone();
-            generated["members"].as_array_mut().unwrap().push(
-                json!({"member_id": "kid", "role_id": "boss", "provider": "codex",
-                    "parent_member_id": "lead"}),
-            );
+            for id in import {
+                generated["members"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"member_id": id, "role_id": "boss", "pool": "codex",
+                        "parent_member_id": "lead"}));
+            }
             let n = self.now();
             self.operator_granted(
                 "policy.commit",
@@ -337,7 +346,7 @@ mod tests {
             let closed_at = self.h.clock.wall().0;
             let none = manifest_digest(std::iter::empty()).unwrap();
             let begin = self.operator_granted(
-                "swarm.mode.begin",
+                "paseo.swarm.mode.begin",
                 &json!({"swarm_id": SWARM, "operation_id": "op-back", "to": "kernel",
                     "expected_mode_revision": n.mode, "expected_policy_revision": n.policy,
                     "expected_lineage_revision": n.lineage,
@@ -347,7 +356,7 @@ mod tests {
                         "barrier": {"closed_at_ms": closed_at, "workers_quiesced": true}},
                     "manifest_digest": none.as_str(), "manifest_count": 0,
                     "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
-                    "import": ["kid"], "parentless_generated": [],
+                    "import": import, "parentless_generated": [],
                     "resulting_policy_digest": resulting.digest().unwrap().as_str(),
                     "confirmed_differences": [], "drivers": [DRV],
                     "last_native_seq": 0}),
@@ -359,10 +368,10 @@ mod tests {
         fn commit_return(&mut self, transition: &Value) -> Value {
             let bound = |member: &str, agent: &str| {
                 json!({"member_id": member, "driver_id": DRV,
-                    "binding": {"kind": "paseo", "agent_id": agent}})
+                    "binding": {"kind": "paseo", "handle": agent}})
             };
             self.operator(
-                "swarm.mode.commit",
+                "paseo.swarm.mode.commit",
                 &json!({"transition_id": transition, "operation_id": "op-back-2",
                     "bindings": [bound("lead", "agent-lead"), bound("alice", "agent-alice"),
                         bound("kid", "fixture-agent")]}),
@@ -394,7 +403,7 @@ mod tests {
             let out = self.driver(
                 "member.spawn",
                 &json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
-                    "member_id": member, "provider": "codex", "grants": [],
+                    "member_id": member, "binding_kind": "paseo", "pool": "codex", "grants": [],
                     "request_digest": digest("aa"), "launch_digest": digest("bb"),
                     "prompt_digest": digest("cc"), "replay_key": key,
                     "operation_id": format!("op-{key}")}),
@@ -404,11 +413,15 @@ mod tests {
 
         /// The driver binds `kid` on native session `agent` for the intent under `key`.
         fn bind_kid(&mut self, key: &str, agent: &str) {
+            self.bind("kid", key, agent);
+        }
+
+        fn bind(&mut self, member: &str, key: &str, agent: &str) {
             let intent = self.intent(key, "").intent_id.to_string();
             self.driver(
                 "session.bind",
-                &json!({"swarm_id": SWARM, "member_id": "kid",
-                    "binding": {"kind": "paseo", "agent_id": agent},
+                &json!({"swarm_id": SWARM, "member_id": member,
+                    "binding": {"kind": "paseo", "handle": agent},
                     "operation_id": format!("bind-{key}"), "intent_id": intent}),
             );
         }
@@ -598,10 +611,10 @@ mod tests {
     fn resolve_after_a_termination<S: FixtureStore>() {
         let mut f = with_kid(fixture(false));
         f["intents"] = json!([uncertain(pinned(I1, "reset", "reset", "rk-reset"))]);
-        let f = granted(f, "intent.resolve", &retry(I1));
         let mut k = Kit::<S>::new(&f);
         k.attach();
         k.terminate_kid();
+        k.grant_now("intent.resolve", &retry(I1));
         k.resolve_is_closed(I1);
         k.cleaned_up("rk-reset", SUPERSEDED, "terminate");
     }
@@ -633,8 +646,8 @@ mod tests {
             policy["members"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"member_id": "bob", "role_id": "boss", "provider": "codex"}));
-            plan = json!([{"action": "create", "member_id": "bob", "replay_key": "rk-bob",
+                .push(json!({"member_id": "bob", "role_id": "boss", "pool": "codex"}));
+            plan = json!([{"action": "create", "binding_kind": "paseo", "member_id": "bob", "replay_key": "rk-bob",
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
         }
         json!({"swarm_id": SWARM, "expected_revision": revision, "digest": digest("dd"),
@@ -714,22 +727,21 @@ mod tests {
             "operation_id": "op-place"});
         let mut f = with_kid(fixture(idempotent));
         f["intents"] = json!([uncertain(pinned(I1, "rebind", "placement", "rk-first"))]);
-        let f = granted(f, "placement.change", &change);
+        let f = granted(f, "paseo.placement.change", &change);
         let f = granted(f, "intent.resolve", &retry(I1));
         let mut k = Kit::<S>::new(&f);
-        k.operator("placement.change", &change);
+        k.operator("paseo.placement.change", &change);
         k.attach();
         assert_eq!(k.lease(), ["rk-second"]);
         k.lapse("rk-second");
         k.operator("intent.resolve", &retry(I1));
         assert_eq!(k.lease(), ["rk-first"]);
         k.bind_kid("rk-first", "agent-1");
-        k.cleaned_up("rk-second", SUPERSEDED, "superseded");
+        k.cleaned_up("rk-second", SUPERSEDED, "placement");
     }
 
-    /// The archive of a terminated generation is `uncertain` while the next generation
-    /// of the same member ID is created; the operator retries it, and then the new
-    /// generation binds on `agent`.
+    /// The archive of a terminated member is `uncertain` while another member is created;
+    /// the operator retries it, and then the other member binds on `agent`.
     fn archive_then_bind<S: FixtureStore>(agent: &str) -> Kit<S> {
         let mut f = with_kid(fixture(true));
         f["lineage"][0]["state"] = json!("terminated");
@@ -738,11 +750,11 @@ mod tests {
         let f = granted(f, "intent.resolve", &retry(I1));
         let mut k = Kit::<S>::new(&f);
         k.attach();
-        k.spawn_kid(LEAD);
+        k.spawn("kid-2", LEAD, "rk-create");
         assert_eq!(k.lease(), ["rk-create"]);
         k.operator("intent.resolve", &retry(I1));
         assert_eq!(k.state("rk-archive", "archive"), PENDING);
-        k.bind_kid("rk-create", agent);
+        k.bind("kid-2", "rk-create", agent);
         k
     }
 
@@ -780,14 +792,14 @@ mod tests {
             "rebind": [{"member_id": "kid", "expected_session": kid_session(),
                 "replay_key": "rk-rebind"}],
             "operation_id": "op-place"});
-        let f = granted(with_kid(fixture(true)), "placement.change", &change);
+        let f = granted(with_kid(fixture(true)), "paseo.placement.change", &change);
         let mut k = Kit::<S>::new(&f);
         k.attach();
-        k.operator("placement.change", &change);
+        k.operator("paseo.placement.change", &change);
         assert_eq!(k.lease(), ["rk-rebind"]);
         k.lapse("rk-rebind");
         k.wait(QUARTER_HOUR);
-        k.cleaned_up("rk-rebind", EXPIRED, "superseded");
+        k.cleaned_up("rk-rebind", EXPIRED, "placement");
     }
 
     /// With a `never_bound` member in the same tick: both cleanups get their own place
@@ -934,7 +946,7 @@ mod tests {
         f["policy"]["members"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"member_id": "bob", "role_id": "boss", "provider": "codex"}));
+            .push(json!({"member_id": "bob", "role_id": "boss", "pool": "codex"}));
         let intents = OLD.iter().map(|(id, kind, member, key)| {
             let mut i = uncertain(pinned(id, kind, "terminate", key));
             i["member_id"] = json!(member);
@@ -1003,6 +1015,47 @@ mod tests {
         assert!(k.lease().is_empty());
     }
 
+    /// A stolen token does not end a member that the host brought back and that has no session
+    /// yet, when its ID is new: an operator names it (SPEC §12.2). `kid` was there before and
+    /// nobody can say who asked for it, so the switch does not spare it.
+    fn a_leaked_token_spares_an_import<S: FixtureStore>() {
+        let (mut k, policy) = after_a_downgrade::<S>(false);
+        let transition = k.begin_return_of(&policy, &["guest", "kid"]);
+        let bound = |member: &str, agent: &str| {
+            json!({"member_id": member, "driver_id": DRV,
+                "binding": {"kind": "paseo", "handle": agent}})
+        };
+        k.operator(
+            "paseo.swarm.mode.commit",
+            &json!({"transition_id": transition, "operation_id": "op-back-2",
+                "bindings": [bound("lead", "agent-lead"), bound("alice", "agent-alice")]}),
+        );
+        let who = PrincipalRef::Driver(DRV.parse().unwrap());
+        let rotate = |k: &mut Kit<S>| {
+            let at = k.h.clock.wall();
+            let forms = swarm_kernel_testkit::fakes::forms();
+            let store = k.h.service.store_mut();
+            let done = store.rotate_leaked(&who, [9; 32], at, &forms);
+            done.unwrap().unwrap()
+        };
+        let done = rotate(&mut k);
+        assert_eq!((done.total.members_terminated, done.spawned_count), (1, 0));
+        assert_eq!(done.total.sessions_suspended, 2);
+        let state = |member: &str| {
+            let store = k.h.service.store();
+            let m = store.latest_lineage(&k.h.swarm, &member.parse().unwrap());
+            m.unwrap().unwrap().state
+        };
+        assert_eq!(
+            state("guest"),
+            swarm_kernel_core::lineage::LineageState::Admitted
+        );
+        assert_eq!(
+            state("kid"),
+            swarm_kernel_core::lineage::LineageState::Terminated
+        );
+    }
+
     /// After the return one Apply plan resets `alice` under the old replay key and
     /// removes `bob`: no `member_busy`, no `replay_key_in_use`, and no `cleanup`.
     fn old_intents_block_nothing<S: FixtureStore>(offline: bool) {
@@ -1012,7 +1065,7 @@ mod tests {
         policy["members"].as_array_mut().unwrap().pop();
         let commit = json!({"swarm_id": SWARM, "expected_revision": k.now().policy,
             "digest": digest("dd"), "policy": policy, "operation_id": "op-apply",
-            "plan": [{"action": "reset", "member_id": "alice", "replay_key": "rk-old-reset",
+            "plan": [{"action": "reset", "binding_kind": "paseo", "member_id": "alice", "replay_key": "rk-old-reset",
                 "expected_session": k.h.session_of("alice").unwrap(),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]});
         let out = k.operator_granted("policy.commit", &commit);
@@ -1027,7 +1080,7 @@ mod tests {
         let (mut k, _) = after_a_downgrade::<S>(false);
         for (id, kind, _, key) in OLD {
             k.grant_now("intent.resolve", &retry(id));
-            k.resolve_is_refused(id, "not_kernel_primary");
+            k.resolve_is_refused(id, "not_kernel_authority");
             assert_eq!(k.state(key, kind), UNCERTAIN, "{key}");
         }
     }
@@ -1037,7 +1090,7 @@ mod tests {
         let (mut k, policy) = after_a_downgrade::<S>(false);
         let transition = k.begin_return(&policy);
         k.operator(
-            "swarm.mode.abort",
+            "paseo.swarm.mode.abort",
             &json!({"transition_id": transition, "operation_id": "op-abort", "reason": "test"}),
         );
         for (_, kind, _, key) in OLD {
@@ -1049,7 +1102,7 @@ mod tests {
     /// `last_transition` is still the later switch (P3-28).
     fn clock_back_between_switches<S: FixtureStore>() {
         let (mut k, policy) = after_a_downgrade::<S>(false);
-        let first = k.operator("swarm.mode.get", &json!({"swarm_id": SWARM}));
+        let first = k.operator("paseo.swarm.mode.get", &json!({"swarm_id": SWARM}));
         assert_eq!(first["last_transition"]["to"], "native", "{first}");
         k.h.clock.set_wall(WallMs(NOW.saturating_sub(86_400_000)));
         k.h =
@@ -1057,7 +1110,7 @@ mod tests {
                 .unwrap();
         let transition = k.begin_return(&policy);
         k.commit_return(&transition);
-        let last = k.operator("swarm.mode.get", &json!({"swarm_id": SWARM}));
+        let last = k.operator("paseo.swarm.mode.get", &json!({"swarm_id": SWARM}));
         assert!(
             last["last_transition"]["committed_at_ms"].as_u64().unwrap()
                 < first["last_transition"]["committed_at_ms"]
@@ -1130,6 +1183,7 @@ mod tests {
         return_after_an_offline_downgrade_ends_old_intents => old_intents_end(true);
         return_after_an_online_downgrade_frees_members_and_keys => old_intents_block_nothing(false);
         return_after_an_offline_downgrade_frees_members_and_keys => old_intents_block_nothing(true);
+        a_leaked_token_spares_what_a_switch_imported => a_leaked_token_spares_an_import();
         aborted_return_changes_no_intent => aborted_return();
         native_refuses_to_resolve_old_intents => resolve_on_native();
         last_transition_ignores_a_clock_step_back => clock_back_between_switches();

@@ -1,0 +1,74 @@
+{
+  "id": "policy-v04-pool-allowlist-omitted-core",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "R2 item 8 / Lead ruling \u2014 core spawn-policy rule: an omitted child pool (null) never sidesteps allowed_pools (whether allowed_pools is ['p1'] or []), a named pool in allowed_pools is allowed, and a named pool outside is refused with reason 'pool' (core reason; the 0.3 wire maps it to provider until H1-7). Case-based helper adapter over SpawnPolicy::reasons: allowed_pools, child_pool (null = omitted), expected_allowed, expected_reason? . [ATK-050, ATK-046]",
+  "input": {
+    "fixture": {
+      "policy": null,
+      "policy_revision": 0,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "cases": [
+      {
+        "name": "named_pool_in_allowlist_allowed",
+        "allowed_pools": [
+          "p1"
+        ],
+        "child_pool": "p1",
+        "expected_allowed": true
+      },
+      {
+        "name": "named_pool_outside_allowlist_refused",
+        "allowed_pools": [
+          "p1"
+        ],
+        "child_pool": "p2",
+        "expected_allowed": false,
+        "expected_reason": "pool"
+      },
+      {
+        "name": "omitted_pool_with_allowlist_refused",
+        "allowed_pools": [
+          "p1"
+        ],
+        "child_pool": null,
+        "expected_allowed": false,
+        "expected_reason": "pool"
+      },
+      {
+        "name": "named_pool_with_empty_allowlist_refused",
+        "allowed_pools": [],
+        "child_pool": "p1",
+        "expected_allowed": false,
+        "expected_reason": "pool"
+      },
+      {
+        "name": "omitted_pool_with_empty_allowlist_refused",
+        "allowed_pools": [],
+        "child_pool": null,
+        "expected_allowed": false,
+        "expected_reason": "pool"
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

@@ -242,7 +242,7 @@ kernel home) so the tests exercise the intended branch, not the pin.
 
 The slice C boundary is verified; the production `OfflineDowngradeCli` is not.
 
-- **Worst-case record.** Build the documented 20,157,763-byte canonical record
+- **Worst-case record.** Build the documented 20,219,203-byte canonical record
   bound (SPEC §14.10) and pass it through the production adapter for `downgrade`
   and `consume`. The adapter must read the whole stdout (no `exec`
   `maxBuffer: FRAME_MAX`; an explicit limit of at least 32 MiB or a stream),

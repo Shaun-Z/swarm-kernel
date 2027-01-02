@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.4:approval",
+  "title": "Swarm Kernel Protocol 0.4 — open operator decisions (SPEC §7.1)",
+  "description": "The list carries no message bodies or launch material. Result objects allow additional fields and item or decision kinds.",
+  "$defs": {
+    "approval.list.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id" },
+        "cursor": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/cursor" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+      },
+      "required": ["swarm_id"],
+      "additionalProperties": false
+    },
+    "approval.list.result": {
+      "type": "object",
+      "properties": {
+        "items": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/item" } },
+        "as_of_ms": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms" },
+        "next_cursor": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/cursor" }
+      },
+      "required": ["items", "as_of_ms"]
+    },
+    "decision": {
+      "type": "object",
+      "properties": {
+        "method": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" },
+        "action": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+        "approval": { "type": "boolean" },
+        "requires_accept_duplicate": { "type": "boolean", "default": false }
+      },
+      "required": ["method", "approval"]
+    },
+    "item": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+        "decisions": { "type": "array", "items": { "$ref": "#/$defs/decision" } }
+      },
+      "required": ["kind", "decisions"],
+      "allOf": [
+        { "if": { "properties": { "kind": { "const": "member_proposal" } } }, "then": { "$ref": "#/$defs/proposal" } },
+        { "if": { "properties": { "kind": { "const": "intent" } } }, "then": { "$ref": "#/$defs/intent" } },
+        { "if": { "properties": { "kind": { "const": "delivery" } } }, "then": { "$ref": "#/$defs/delivery" } }
+      ]
+    },
+    "proposal": {
+      "properties": {
+        "proposal_id": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/proposal_id" },
+        "parent_member_id": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id" },
+        "member_id": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id" },
+        "proposal_digest": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest" },
+        "created_at_ms": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms" },
+        "expires_at_ms": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms" },
+        "reasons": { "$ref": "urn:swarm-kernel:0.4:lifecycle#/$defs/proposal/properties/reasons" }
+      },
+      "required": ["proposal_id", "parent_member_id", "member_id", "proposal_digest", "created_at_ms", "expires_at_ms", "reasons"]
+    },
+    "intent": {
+      "properties": {
+        "intent_id": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id" },
+        "intent_kind": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+        "member_id": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id" },
+        "created_at_ms": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms" },
+        "outcome_unknown": { "type": "boolean" }
+      },
+      "required": ["intent_id", "intent_kind", "created_at_ms", "outcome_unknown"]
+    },
+    "delivery": {
+      "properties": {
+        "delivery_id": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/delivery_id" },
+        "sender": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id" },
+        "recipient": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id" },
+        "admitted_at_ms": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms" },
+        "expires_at_ms": { "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms" },
+        "outcome_unknown": { "type": "boolean" }
+      },
+      "required": ["delivery_id", "sender", "recipient", "admitted_at_ms", "expires_at_ms", "outcome_unknown"]
+    }
+  },
+  "x-methods": {
+    "approval.list": { "roles": ["operator"] }
+  }
+}

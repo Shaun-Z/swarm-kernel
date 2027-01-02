@@ -1,19 +1,18 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:swarm-kernel:0.3:lifecycle",
-  "title": "Swarm Kernel Protocol 0.3 — lineage, member methods and lifecycle intents (SPEC §14.4–§14.8). DRAFT (P3-3); not normative until the Lead accepts it.",
-  "description": "No view carries prompt text or launch details, only digests. Every object denies unknown members. `x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14 is normative. member.terminate: scope one is a driver call, remove and stop_all are operator calls.",
+  "$id": "urn:swarm-kernel:0.4:lifecycle",
+  "title": "Swarm Kernel Protocol 0.4 — lineage, member methods and lifecycle intents (SPEC §14.4–§14.8)",
+  "description": "No view carries prompt text or launch details, only digests. Every object denies unknown members. `x-methods` lists the roles that may call each method; SPEC §14 is normative. member.terminate: scope one is a driver call, remove and stop_all are operator calls.",
   "$defs": {
     "intent_kind": {
+      "description": "Core intent kinds; rebind, publish and workspace are extension kinds (SPEC §15.8, §15.12).",
       "enum": [
         "create",
         "reset",
-        "rebind",
         "archive",
-        "cleanup",
-        "publish",
-        "workspace"
-      ]
+        "cleanup"
+      ],
+      "x-unknown": "Cannot happen, because a new kind belongs to a capability. If it does, report nothing about the intent, let its lease lapse and tell the operator."
     },
     "intent_state": {
       "enum": [
@@ -23,14 +22,16 @@
         "failed",
         "uncertain",
         "cancelled"
-      ]
+      ],
+      "x-unknown": "Not known to be over: start nothing in its place, read it again later."
     },
     "lineage_record": {
       "description": "A lineage member including terminated generations (hand-back record, SPEC §14.10).",
       "type": "object",
+      "x-closed": true,
       "properties": {
         "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
         "generation": {
           "type": "integer",
@@ -38,16 +39,16 @@
           "maximum": 9007199254740991
         },
         "parent_member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
-        "provider": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        "pool": {
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/pool_id"
         },
         "grants": {
           "description": "Absent means the default rules: only a switch import of a Role without grants produces it; spawned members always carry an explicit list (SPEC §14.4, §14.9). Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel (SPEC §14.4).",
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+            "$ref": "urn:swarm-kernel:0.4:policy#/$defs/grant"
           },
           "maxItems": 32
         },
@@ -57,19 +58,19 @@
           "maximum": 16
         },
         "state": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/lineage_state"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/lineage_state"
         },
         "origin_node": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/node_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/node_id"
         },
         "admitted_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "activated_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "terminated_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "terminated_reason": {
           "enum": [
@@ -80,14 +81,14 @@
             "parent_removed",
             "never_bound",
             "switch_retired"
-          ]
+          ],
+          "x-unknown": "Show it and decide nothing by it."
         }
       },
       "required": [
         "member_id",
         "generation",
         "parent_member_id",
-        "provider",
         "depth",
         "state",
         "origin_node",
@@ -99,7 +100,7 @@
       "type": "object",
       "properties": {
         "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
         "generation": {
           "type": "integer",
@@ -107,16 +108,16 @@
           "maximum": 9007199254740991
         },
         "parent_member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
-        "provider": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        "pool": {
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/pool_id"
         },
         "grants": {
           "description": "Absent means the default rules: only a switch import of a Role without grants produces it; spawned members always carry an explicit list (SPEC §14.4, §14.9). Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel (SPEC §14.4).",
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+            "$ref": "urn:swarm-kernel:0.4:policy#/$defs/grant"
           },
           "maxItems": 32
         },
@@ -126,23 +127,22 @@
           "maximum": 16
         },
         "state": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/lineage_state"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/lineage_state"
         },
         "origin_node": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/node_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/node_id"
         },
         "admitted_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "activated_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         }
       },
       "required": [
         "member_id",
         "generation",
         "parent_member_id",
-        "provider",
         "depth",
         "state",
         "origin_node",
@@ -152,24 +152,28 @@
     },
     "proposal": {
       "type": "object",
+      "x-closed": true,
       "properties": {
         "proposal_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/proposal_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/proposal_id"
         },
         "parent_member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
         "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
-        "provider": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        "pool": {
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/pool_id"
+        },
+        "binding_kind": {
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/launch_kind"
         },
         "grants": {
           "description": "Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel with invalid_params (SPEC §14.4).",
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+            "$ref": "urn:swarm-kernel:0.4:policy#/$defs/grant"
           },
           "maxItems": 32
         },
@@ -179,16 +183,17 @@
           "maximum": 16
         },
         "request_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "launch_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "prompt_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "replay_key": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+          "description": "Absent in what a driver reads with member.proposals (SPEC §14.7).",
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/replay_key"
         },
         "reasons": {
           "type": "array",
@@ -197,16 +202,17 @@
               "disabled",
               "count",
               "depth",
-              "provider",
+              "pool",
               "rate"
-            ]
+            ],
+            "x-unknown": "Show it and decide nothing by it."
           },
           "maxItems": 5,
           "minItems": 1,
           "uniqueItems": true
         },
         "proposal_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "state": {
           "enum": [
@@ -215,35 +221,35 @@
             "rejected",
             "expired",
             "superseded"
-          ]
+          ],
+          "x-unknown": "Not known to be over: start nothing in its place, read it again later."
         },
         "created_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "expires_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "decided_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "decided_by": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operator_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operator_id"
         },
         "decision_auth_method": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/auth_method"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/auth_method"
         }
       },
       "required": [
         "proposal_id",
         "parent_member_id",
         "member_id",
-        "provider",
+        "binding_kind",
         "grants",
         "depth",
         "request_digest",
         "launch_digest",
         "prompt_digest",
-        "replay_key",
         "reasons",
         "proposal_digest",
         "state",
@@ -253,19 +259,20 @@
       "additionalProperties": false
     },
     "intent": {
+      "description": "An intent of the kernel. One that comes from a plan with workspace has the origin apply here (SPEC §15.12).",
       "type": "object",
       "properties": {
         "intent_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
         },
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "kind": {
           "$ref": "#/$defs/intent_kind"
         },
         "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
         "generation": {
           "type": "integer",
@@ -277,69 +284,71 @@
             "spawn",
             "approve",
             "apply",
-            "restore",
             "reset",
-            "placement",
             "terminate",
             "remove",
             "stop_all",
             "parent_removed",
             "never_bound",
             "superseded"
-          ]
+          ],
+          "x-unknown": "Show it and decide nothing by it."
         },
         "expected_session": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
+        },
+        "binding_kind": {
+          "description": "The kind that a driver has to declare to get the intent (SPEC §15.8).",
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/launch_kind"
         },
         "binding": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/driver_binding"
         },
         "launch_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "prompt_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "placement": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
-        },
-        "project_ref": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
-        },
-        "publication_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/placement_ref"
         },
         "depends_on": {
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+            "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
           },
           "maxItems": 2,
           "uniqueItems": true
         },
         "replay_key": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+          "description": "Always in driver.intents. In intent.list only for an operator, and for the driver that has or last had the lease (SPEC §14.7).",
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/replay_key"
         },
         "state": {
           "$ref": "#/$defs/intent_state"
         },
         "lease_epoch": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
+        },
+        "attach_epoch": {
+          "description": "The attachment that has the lease, while it is dispatching (SPEC §15.4).",
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
         },
         "outcome_unknown": {
           "type": "boolean"
         },
         "issued_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "expires_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "settled_at_ms": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/timestamp_ms"
         },
         "reason": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/settlement_reason"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/settlement_reason"
         }
       },
       "required": [
@@ -347,7 +356,7 @@
         "swarm_id",
         "kind",
         "origin",
-        "replay_key",
+        "binding_kind",
         "state",
         "lease_epoch",
         "outcome_unknown",
@@ -357,49 +366,54 @@
       "additionalProperties": false
     },
     "member.spawn.params": {
+      "description": "A member without pool is uncapped (SPEC §15.6). binding_kind is never none (SPEC §15.8).",
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "parent": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
         },
         "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
-        "provider": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        "pool": {
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/pool_id"
+        },
+        "binding_kind": {
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/launch_kind"
         },
         "grants": {
           "description": "Its canonical JSON (SPEC §12.4) is at most 8,192 bytes, enforced by the kernel with invalid_params (SPEC §14.4).",
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+            "$ref": "urn:swarm-kernel:0.4:policy#/$defs/grant"
           },
           "maxItems": 32
         },
         "request_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "description": "SHA-256 of the spawner's full spawn request; opaque.",
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "launch_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "prompt_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "replay_key": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/replay_key"
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [
         "swarm_id",
         "parent",
         "member_id",
-        "provider",
+        "binding_kind",
         "grants",
         "request_digest",
         "launch_digest",
@@ -421,10 +435,10 @@
               "$ref": "#/$defs/lineage_member"
             },
             "intent_id": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
             },
             "lineage_revision": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
             }
           },
           "required": [
@@ -457,16 +471,16 @@
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "proposal_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/proposal_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/proposal_id"
         },
         "proposal_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/digest"
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [
@@ -484,10 +498,10 @@
           "$ref": "#/$defs/lineage_member"
         },
         "intent_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
         },
         "lineage_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
         }
       },
       "required": [
@@ -501,13 +515,13 @@
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "proposal_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/proposal_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/proposal_id"
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [
@@ -533,7 +547,7 @@
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "scope": {
           "enum": [
@@ -543,13 +557,13 @@
           ]
         },
         "actor": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
         },
         "target_member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [
@@ -614,6 +628,7 @@
       ]
     },
     "member.terminate.result": {
+      "description": "`unarchived_members` are terminated members whose native session may still run: their damaged session row left no way to issue the archive intent, so somebody has to end it in the harness (SPEC §14.6). Each is also in `terminated`; the field is absent instead of empty.",
       "type": "object",
       "properties": {
         "terminated": {
@@ -622,7 +637,7 @@
             "type": "object",
             "properties": {
               "member_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+                "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
               },
               "generation": {
                 "type": "integer",
@@ -635,7 +650,8 @@
                   "removed",
                   "stop_all",
                   "ancestor_terminated"
-                ]
+                ],
+                "x-unknown": "Show it and decide nothing by it."
               }
             },
             "required": [
@@ -650,15 +666,24 @@
         "intents": {
           "type": "array",
           "items": {
-            "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+            "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
           },
-          "maxItems": 512
+          "maxItems": 1280,
+          "description": "At most one cleanup for each of 1,024 open intents that count, and one archive for each of 256 members (SPEC §14.7)."
         },
         "lineage_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
         },
         "policy_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
+        },
+        "unarchived_members": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
+          },
+          "minItems": 1,
+          "maxItems": 256
         }
       },
       "required": [
@@ -673,7 +698,7 @@
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         }
       },
       "required": [
@@ -685,10 +710,10 @@
       "type": "object",
       "properties": {
         "policy_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
         },
         "lineage_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/uint53"
         },
         "members": {
           "type": "array",
@@ -698,7 +723,7 @@
           "maxItems": 256
         },
         "as_of": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/as_of"
         }
       },
       "required": [
@@ -713,7 +738,7 @@
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "state": {
           "enum": [
@@ -725,7 +750,7 @@
           ]
         },
         "cursor": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/cursor"
         },
         "limit": {
           "type": "integer",
@@ -749,7 +774,7 @@
           "maxItems": 200
         },
         "next_cursor": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/cursor"
         }
       },
       "required": [
@@ -761,19 +786,19 @@
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
         "expected_session": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/session_ref"
         },
         "replay_key": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/replay_key"
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [
@@ -789,7 +814,7 @@
       "type": "object",
       "properties": {
         "intent_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
         }
       },
       "required": [
@@ -797,93 +822,11 @@
       ],
       "additionalProperties": false
     },
-    "placement.change.params": {
-      "type": "object",
-      "properties": {
-        "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
-        },
-        "expected_placement_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-        },
-        "placement": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
-        },
-        "rebind": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "member_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
-              },
-              "expected_session": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
-              },
-              "replay_key": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
-              }
-            },
-            "required": [
-              "member_id",
-              "expected_session",
-              "replay_key"
-            ],
-            "additionalProperties": false
-          },
-          "maxItems": 512
-        },
-        "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
-        }
-      },
-      "required": [
-        "swarm_id",
-        "expected_placement_revision",
-        "placement",
-        "rebind",
-        "operation_id"
-      ],
-      "additionalProperties": false
-    },
-    "placement.change.result": {
-      "type": "object",
-      "properties": {
-        "placement_revision": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
-        },
-        "intents": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "member_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
-              },
-              "intent_id": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
-              }
-            },
-            "required": [
-              "member_id",
-              "intent_id"
-            ],
-            "additionalProperties": false
-          },
-          "maxItems": 512
-        }
-      },
-      "required": [
-        "placement_revision",
-        "intents"
-      ],
-      "additionalProperties": false
-    },
     "driver.intents.params": {
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "max": {
           "type": "integer",
@@ -902,7 +845,19 @@
         "intents": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/intent"
+            "description": "Without the ext.paseo echo only the first shape (SPEC §15.12).",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/intent"
+              },
+              {
+                "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_intent"
+              }
+            ],
+            "required": [
+              "replay_key",
+              "attach_epoch"
+            ]
           },
           "maxItems": 64
         }
@@ -915,19 +870,24 @@
     "intent_outcome": {
       "oneOf": [
         {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "const": "done"
+          "description": "With the ext.paseo echo either shape, without it the first (SPEC §15.12).",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "done"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "additionalProperties": false
             },
-            "placement": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
+            {
+              "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_done"
             }
-          },
-          "required": [
-            "kind"
-          ],
-          "additionalProperties": false
+          ]
         },
         {
           "type": "object",
@@ -939,7 +899,7 @@
               "type": "boolean"
             },
             "reason": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/reason"
+              "$ref": "urn:swarm-kernel:0.4:common#/$defs/reason"
             }
           },
           "required": [
@@ -967,7 +927,7 @@
       "type": "object",
       "properties": {
         "intent_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
         },
         "lease_epoch": {
           "type": "integer",
@@ -994,7 +954,8 @@
             "done",
             "failed",
             "uncertain"
-          ]
+          ],
+          "x-unknown": "Not known to be over: start nothing in its place, read it again later."
         }
       },
       "required": [
@@ -1006,7 +967,7 @@
       "type": "object",
       "properties": {
         "intent_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/intent_id"
         },
         "action": {
           "enum": [
@@ -1018,7 +979,7 @@
           "type": "boolean"
         },
         "operation_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/operation_id"
         }
       },
       "required": [
@@ -1035,7 +996,8 @@
           "enum": [
             "failed",
             "pending"
-          ]
+          ],
+          "x-unknown": "Not known to be over: start nothing in its place, read it again later."
         }
       },
       "required": [
@@ -1047,7 +1009,7 @@
       "type": "object",
       "properties": {
         "swarm_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/swarm_id"
         },
         "state": {
           "enum": [
@@ -1060,10 +1022,10 @@
           ]
         },
         "member_id": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/member_id"
         },
         "cursor": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/cursor"
         },
         "limit": {
           "type": "integer",
@@ -1082,15 +1044,23 @@
         "intents": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/intent"
+            "description": "Without the ext.paseo echo only the first shape (SPEC §15.12).",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/intent"
+              },
+              {
+                "$ref": "urn:swarm-kernel:0.4:ext-paseo#/$defs/paseo_intent"
+              }
+            ]
           },
           "maxItems": 200
         },
         "next_cursor": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/cursor"
         },
         "as_of": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of"
+          "$ref": "urn:swarm-kernel:0.4:common#/$defs/as_of"
         }
       },
       "required": [
@@ -1102,76 +1072,59 @@
   },
   "x-methods": {
     "member.spawn": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "member.approve": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]
     },
     "member.reject": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]
     },
     "member.terminate": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver"
       ]
     },
     "lineage.get": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver"
       ]
     },
     "member.proposals": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver"
       ]
     },
     "member.reset": {
-      "since": "0.3",
-      "roles": [
-        "operator"
-      ]
-    },
-    "placement.change": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]
     },
     "driver.intents": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "driver.intent_report": {
-      "since": "0.3",
       "roles": [
         "driver"
       ]
     },
     "intent.resolve": {
-      "since": "0.3",
       "roles": [
         "operator"
       ]
     },
     "intent.list": {
-      "since": "0.3",
       "roles": [
         "operator",
         "driver"

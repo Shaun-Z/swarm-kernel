@@ -1,0 +1,236 @@
+{
+  "id": "reset-kind-change-token-refused",
+  "spec_section": "15.8",
+  "applies_to": "kernel",
+  "description": "SPEC §15.8 member.reset (H1-2 #193): a token-only reset whose approved launch kind (paseo) differs from the expected session's kind (acme.chat) gets conflict / kind_change_gated and issues nothing, on every attempt; a reset whose approved launch kind equals the session's kind is issued with that kind. The gated plan path that may change kind is covered by testkit/tests/kind_gate.rs, because its plan-entry binding_kind is a 0.4 field.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 2,
+        "orchestrator_member_id": "lead",
+        "contact_members": [
+          "lead"
+        ],
+        "roles": [
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "worker-lead",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "swarm.terminate"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "worker-lead",
+            "pool": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "pool": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "pool": "codex"
+          }
+        ],
+        "concurrency": {
+          "pools": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        },
+        "driver_b": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "binding": {
+            "kind": "acme.chat",
+            "handle": "h-alice"
+          }
+        },
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "driver_id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "member_id": "lead",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "launches": [
+        {
+          "member_id": "alice",
+          "generation": 0,
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "binding_kind": "paseo"
+        },
+        {
+          "member_id": "bob",
+          "generation": 0,
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "binding_kind": "paseo"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "token-alice",
+        "caller": "operator",
+        "method": "member.reset",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "expected_session": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "replay_key": "rk-alice",
+          "operation_id": "op-token-alice"
+        }
+      },
+      {
+        "name": "token-alice-again",
+        "caller": "operator",
+        "method": "member.reset",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "expected_session": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "replay_key": "rk-alice-2",
+          "operation_id": "op-token-alice-again"
+        }
+      },
+      {
+        "name": "token-bob",
+        "caller": "operator",
+        "method": "member.reset",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "expected_session": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "replay_key": "rk-bob",
+          "operation_id": "op-token-bob"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "token-alice",
+        "error_code": "conflict",
+        "error_reason": "kind_change_gated"
+      },
+      {
+        "name": "token-alice-again",
+        "error_code": "conflict",
+        "error_reason": "kind_change_gated"
+      },
+      {
+        "name": "token-bob",
+        "result_has": [
+          "intent_id"
+        ]
+      }
+    ],
+    "intents_of": {
+      "alice": [],
+      "bob": [
+        {
+          "kind": "reset",
+          "state": "pending",
+          "origin": "reset",
+          "binding_kind": "paseo"
+        }
+      ]
+    },
+    "approved_launch": {
+      "alice": {
+        "generation": 0,
+        "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "binding_kind": "paseo"
+      }
+    },
+    "audit_counts": {
+      "member.reset": 1
+    }
+  }
+}

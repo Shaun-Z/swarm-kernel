@@ -6,7 +6,7 @@ loaded the saved session from a fresh process. It also supplied a working
 MCP tool. Paseo dev listed the external session as an **import candidate**
 without adding it to the agent list. This supports a future OpenCode driver
 prototype. Phase 3 keeps the Paseo plugin as the driver.
-[SessionDriver ADR](../../../.forge/adr/261208-034152-kernel-session-driver-project-and-operations.md)
+[SessionDriver ADR](https://github.com/Shaun-Z/paseo-agent-swarm/blob/main/.forge/adr/261208-034152-kernel-session-driver-project-and-operations.md)
 
 **Evidence labels.** Verified means observed on this host. Assumed means a
 mapping inferred from the protocol, upstream documentation or installed

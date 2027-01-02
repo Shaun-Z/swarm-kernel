@@ -2,11 +2,11 @@
   "id": "intent-report",
   "spec_section": "14.7",
   "applies_to": "kernel",
-  "description": "SPEC §14.7 — driver.intent_report check order and terminal rule, dependency cancellation, and the lease lapse after the attached connection closes; idempotent and non-idempotent archives settle differently. [ATK-016, ATK-034]",
+  "description": "SPEC §14.7, §15.8 — driver.intent_report check order and terminal rule, dependency cancellation, and the lease lapse after the attached connection closes; idempotent and non-idempotent archives settle differently. [ATK-016, ATK-034] A pinned intent from outside its effect domain (including the pinned principal without an attachment) answers the unknown-ID not_found (§15.8).",
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -35,21 +35,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -59,7 +59,7 @@
           "auto_approve": true,
           "max_generated_members": 6,
           "max_depth": 2,
-          "allowed_providers": [
+          "allowed_pools": [
             "codex"
           ]
         }
@@ -87,7 +87,8 @@
           ],
           "capabilities": [
             "ack",
-            "lifecycle"
+            "lifecycle",
+            "ext.paseo"
           ]
         },
         "driver_plain": {
@@ -97,7 +98,8 @@
             "swarm_0123456789ABCDEFGHJKMNPQRS"
           ],
           "capabilities": [
-            "ack"
+            "ack",
+            "ext.paseo"
           ]
         }
       },
@@ -227,7 +229,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 1,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-attach"
         }
       },
@@ -310,8 +314,7 @@
     "step_expectations": [
       {
         "name": "not_attached",
-        "error_code": "conflict",
-        "error_reason": "not_attached"
+        "error_code": "not_found"
       },
       {
         "name": "refused",

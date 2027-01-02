@@ -9,7 +9,7 @@
         "now_utc_ms": 1700000000000
       },
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -29,21 +29,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -57,6 +57,9 @@
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS",
             "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "operator_b": {
@@ -111,7 +114,7 @@
         {
           "operator": "operator",
           "kind": "read",
-          "method": "shadow.windows",
+          "method": "paseo.shadow.windows",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
       ]
@@ -120,7 +123,7 @@
       {
         "name": "first",
         "caller": "operator",
-        "method": "shadow.windows",
+        "method": "paseo.shadow.windows",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -128,7 +131,7 @@
       {
         "name": "second",
         "caller": "operator",
-        "method": "shadow.windows",
+        "method": "paseo.shadow.windows",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -136,7 +139,7 @@
       {
         "name": "stages",
         "caller": "operator",
-        "method": "shadow.stages",
+        "method": "paseo.shadow.stages",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
@@ -144,7 +147,7 @@
       {
         "name": "other_swarm",
         "caller": "operator",
-        "method": "shadow.windows",
+        "method": "paseo.shadow.windows",
         "params": {
           "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS"
         }
@@ -163,7 +166,7 @@
       {
         "name": "unknown_swarm",
         "caller": "operator",
-        "method": "shadow.windows",
+        "method": "paseo.shadow.windows",
         "params": {
           "swarm_id": "swarm_7123456789ABCDEFGHJKMNPQRS"
         }

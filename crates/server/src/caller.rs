@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use swarm_kernel_core::ids::{DriverId, ObserverId, OperatorId, SwarmId};
+use swarm_kernel_core::ids::{CredentialId, DriverId, MemberId, ObserverId, OperatorId, SwarmId};
 use swarm_kernel_core::traits::PrincipalRef;
-use swarm_kernel_proto::handshake::{AVAILABILITY, ClientRole, PrincipalKind, Version};
+use swarm_kernel_proto::ext_paseo::serves_extension;
+use swarm_kernel_proto::handshake::{AVAILABILITY, ClientRole, PrincipalKind};
 use swarm_kernel_proto::preauth::Authenticated;
 
 /// Who is calling, as established by `auth` (SPEC §5).
@@ -18,20 +19,23 @@ pub struct Caller {
     pub idempotent_deliver: bool,
     /// The driver declared the accepted `lifecycle` capability (SPEC §5, §14.7).
     pub lifecycle: bool,
-    /// The driver declared `idempotent_lifecycle`, accepted from 0.3 (SPEC §14.7).
+    /// The driver declared `idempotent_lifecycle`, accepted (SPEC §14.7).
     pub idempotent_lifecycle: bool,
-    /// The caller declared `availability`, accepted from 0.3 for drivers and operators
+    /// The caller declared `availability`, accepted for drivers and operators
     /// (SPEC §14.15).
     pub availability: bool,
+    /// The connection asked for the migration extension and the kernel serves it (SPEC
+    /// §15.12): its methods, its fields and the `native` side of the policy methods.
+    pub extension: bool,
     /// The principal's credential epoch at authentication; re-validated on every
     /// request when set (SPEC §12.2). `None` only for in-process callers in tests.
     pub credential_epoch: Option<u64>,
-    /// The session's negotiated protocol version (0.2 for in-process callers unless
-    /// set): 0.3 rules apply only from 0.3 (SPEC §14.1).
-    pub version: Version,
     /// The transport connection the request arrived on. A Driver attachment belongs
     /// to one connection (SPEC §14.2); `None` (in-process callers) is never attached.
     pub connection: Option<ConnectionId>,
+    /// The member of a session credential, which never changes. `None` for every other
+    /// principal and when it is not known: such a caller gets no `inbox.available`.
+    pub member: Option<MemberId>,
 }
 
 /// Identifies one transport connection for the lifetime of the process; never reused.
@@ -47,9 +51,10 @@ impl Caller {
             lifecycle: false,
             idempotent_lifecycle: false,
             availability: false,
+            extension: false,
             credential_epoch: None,
-            version: Version::V0_2,
             connection: None,
+            member: None,
         }
     }
 
@@ -65,9 +70,10 @@ impl Caller {
             lifecycle: false,
             idempotent_lifecycle: false,
             availability: false,
+            extension: false,
             credential_epoch: None,
-            version: Version::V0_2,
             connection: None,
+            member: None,
         }
     }
 
@@ -79,9 +85,26 @@ impl Caller {
             lifecycle: false,
             idempotent_lifecycle: false,
             availability: false,
+            extension: false,
             credential_epoch: None,
-            version: Version::V0_2,
             connection: None,
+            member: None,
+        }
+    }
+
+    /// A session credential acting in its one Swarm (SPEC §15.3).
+    pub fn session(id: CredentialId, swarm: SwarmId) -> Self {
+        Self {
+            principal: PrincipalRef::Session(id),
+            scopes: [swarm].into_iter().collect(),
+            idempotent_deliver: false,
+            lifecycle: false,
+            idempotent_lifecycle: false,
+            availability: false,
+            extension: false,
+            credential_epoch: None,
+            connection: None,
+            member: None,
         }
     }
 
@@ -108,15 +131,26 @@ impl Caller {
                 ObserverId::parse(&principal.id).ok()?,
                 scopes,
             )),
+            // Its one Swarm is its scope; the auth result names it twice and both
+            // must agree (refuse when uncertain).
+            (ClientRole::Session, PrincipalKind::Session) => {
+                let swarm = principal.swarm_id.as_ref()?.0;
+                let only = auth.auth.scopes.len() == 1
+                    && auth.auth.scopes.first().is_some_and(|s| s.0 == swarm);
+                let id = CredentialId::parse(&principal.id).ok()?;
+                let member = principal.member_id.as_ref()?.0.clone();
+                only.then(|| Self {
+                    member: Some(member),
+                    ..Self::session(id, swarm)
+                })
+            }
             _ => None,
         }
-        .map(|caller| caller.at(auth.version).with_availability(has(AVAILABILITY)))
-    }
-
-    /// The same caller in a session negotiated at `version`.
-    pub fn at(mut self, version: Version) -> Self {
-        self.version = version;
-        self
+        .map(|caller| {
+            caller
+                .with_availability(has(AVAILABILITY))
+                .with_extension(serves_extension(&auth.capabilities))
+        })
     }
 
     /// The same driver with the lifecycle capabilities it declared and the kernel
@@ -133,6 +167,12 @@ impl Caller {
         self
     }
 
+    /// The same caller with or without the migration extension.
+    pub fn with_extension(mut self, extension: bool) -> Self {
+        self.extension = extension;
+        self
+    }
+
     /// The same caller on connection `connection`.
     pub fn on(mut self, connection: ConnectionId) -> Self {
         self.connection = Some(connection);
@@ -144,6 +184,15 @@ impl Caller {
             PrincipalRef::Operator(_) => ClientRole::Operator,
             PrincipalRef::Driver(_) => ClientRole::Driver,
             PrincipalRef::Observer(_) => ClientRole::Observer,
+            PrincipalRef::Session(_) => ClientRole::Session,
+        }
+    }
+
+    /// The credential of a session principal (SPEC §15.3).
+    pub fn credential_id(&self) -> Option<swarm_kernel_core::ids::CredentialId> {
+        match self.principal {
+            PrincipalRef::Session(id) => Some(id),
+            _ => None,
         }
     }
 

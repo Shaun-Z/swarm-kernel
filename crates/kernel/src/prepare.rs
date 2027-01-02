@@ -6,13 +6,14 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
-use swarm_kernel_core::authority::NativeMode;
+use swarm_kernel_core::ext_paseo::switch::NativeMode;
 use swarm_kernel_core::ids::{OperationId, SwarmId};
-use swarm_kernel_proto::handback::{DOWNGRADE_METHOD, DowngradeRequest};
+use swarm_kernel_proto::ext_paseo::handback::{DOWNGRADE_METHOD, DowngradeRequest};
 use swarm_kernel_proto::text::{Digest, Str, Uint53};
 use swarm_kernel_server::{OfflineCheck, OfflineState, OfflineView, Service, Store};
 
 use crate::downgrade::{kernel_err, parse_request};
+use crate::operator;
 
 /// The arguments of the command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,16 +49,6 @@ pub fn shell_word(word: &str) -> String {
     }
 }
 
-/// The refusal of a command that reads only: the ledger has the older schema version
-/// `v`, and which command upgrades it.
-pub fn older_schema(home: &Path, v: u32) -> String {
-    format!(
-        "the ledger has the older schema version {v}. With the kernel stopped, upgrade it \
-         with: swarm-kernel --home {} principal list. Then run this command again",
-        shell_word(&home.to_string_lossy())
-    )
-}
-
 /// What `swarm downgrade` adds on stderr when the request is out of date.
 pub fn stale_hint(home: &Path, p: &DowngradeRequest) -> String {
     format!(
@@ -89,7 +80,7 @@ fn transition(state: &OfflineState) -> Option<Value> {
 /// The text for the human. Free text from the store is JSON-encoded, so no control
 /// character reaches the terminal.
 fn text(a: &Args, s: &OfflineState, path: &Path, digest: &str, passphrase: bool) -> String {
-    let quoted = |s: &str| Value::String(s.to_owned()).to_string();
+    let quoted = |s: &str| operator::shown(&[Value::String(s.to_owned()).to_string()]);
     let open = s.transition.as_ref().map_or_else(
         || "none".to_owned(),
         |t| {

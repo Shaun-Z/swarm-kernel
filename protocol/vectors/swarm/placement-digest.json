@@ -1,0 +1,714 @@
+{
+  "id": "placement-digest",
+  "spec_section": "15.12",
+  "applies_to": "kernel",
+  "description": "SPEC §15.12: for a registered Swarm the core placement is sha256: and the hex SHA-256 of the RFC 8785 JSON of the pair, the same for every connection, and the pair stands beside it only with the echo. Where the two references meet and which is which count. A reference holds no character that JSON escapes and none outside ASCII, so such a pair is refused.",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 2,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "boss",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "boss",
+            "pool": "p"
+          }
+        ],
+        "concurrency": {
+          "pools": {
+            "p": 1
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1,
+          "placement_revision": 1,
+          "placement": {
+            "project_ref": "p",
+            "workspace_ref": "w"
+          }
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
+          ]
+        },
+        "bare": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "passphrases": [
+        "operator"
+      ],
+      "grants": [
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "paseo.placement.change",
+          "operation_id": "op-1",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "request": {
+            "method": "paseo.placement.change",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-1",
+              "expected_placement_revision": 1,
+              "placement": {
+                "project_ref": "ab",
+                "workspace_ref": "c"
+              },
+              "rebind": []
+            }
+          }
+        },
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "paseo.placement.change",
+          "operation_id": "op-2",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "request": {
+            "method": "paseo.placement.change",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-2",
+              "expected_placement_revision": 2,
+              "placement": {
+                "project_ref": "a",
+                "workspace_ref": "bc"
+              },
+              "rebind": []
+            }
+          }
+        },
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "paseo.placement.change",
+          "operation_id": "op-3",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "request": {
+            "method": "paseo.placement.change",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-3",
+              "expected_placement_revision": 3,
+              "placement": {
+                "project_ref": "c",
+                "workspace_ref": "ab"
+              },
+              "rebind": []
+            }
+          }
+        },
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "paseo.placement.change",
+          "operation_id": "op-4",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "request": {
+            "method": "paseo.placement.change",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-4",
+              "expected_placement_revision": 4,
+              "placement": {
+                "project_ref": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                "workspace_ref": "Az09._:-"
+              },
+              "rebind": []
+            }
+          }
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "bare-1",
+        "caller": "bare",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "operator-1",
+        "caller": "operator",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "move-1",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-1",
+          "expected_placement_revision": 1,
+          "placement": {
+            "project_ref": "ab",
+            "workspace_ref": "c"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "bare-2",
+        "caller": "bare",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "operator-2",
+        "caller": "operator",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "move-2",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-2",
+          "expected_placement_revision": 2,
+          "placement": {
+            "project_ref": "a",
+            "workspace_ref": "bc"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "bare-3",
+        "caller": "bare",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "operator-3",
+        "caller": "operator",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "move-3",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-3",
+          "expected_placement_revision": 3,
+          "placement": {
+            "project_ref": "c",
+            "workspace_ref": "ab"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "bare-4",
+        "caller": "bare",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "operator-4",
+        "caller": "operator",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "move-4",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-4",
+          "expected_placement_revision": 4,
+          "placement": {
+            "project_ref": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "workspace_ref": "Az09._:-"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "bare-5",
+        "caller": "bare",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "operator-5",
+        "caller": "operator",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "quote-project_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-quote-project_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "a\"b",
+            "workspace_ref": "w"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "quote-workspace_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-quote-workspace_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "p",
+            "workspace_ref": "a\"b"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "backslash-project_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-backslash-project_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "a\\b",
+            "workspace_ref": "w"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "backslash-workspace_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-backslash-workspace_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "p",
+            "workspace_ref": "a\\b"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "control-project_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-control-project_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "a\nb",
+            "workspace_ref": "w"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "control-workspace_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-control-workspace_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "p",
+            "workspace_ref": "a\nb"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "non-ascii-project_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-non-ascii-project_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "projé",
+            "workspace_ref": "w"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "non-ascii-workspace_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-non-ascii-workspace_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "p",
+            "workspace_ref": "projé"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "empty-project_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-empty-project_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "",
+            "workspace_ref": "w"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "empty-workspace_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-empty-workspace_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "p",
+            "workspace_ref": ""
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "long-project_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-long-project_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "workspace_ref": "w"
+          },
+          "rebind": []
+        }
+      },
+      {
+        "name": "long-workspace_ref",
+        "caller": "operator",
+        "method": "paseo.placement.change",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-long-workspace_ref",
+          "expected_placement_revision": 5,
+          "placement": {
+            "project_ref": "p",
+            "workspace_ref": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          },
+          "rebind": []
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "bare-1",
+        "result_fields": {
+          "record": {
+            "authority": "kernel",
+            "driver_epoch": 0,
+            "worker_generation": 0,
+            "placement_revision": 1,
+            "placement": "sha256:142c684d0c348d5bc55ab1eb1e6165cbf576b9e0e1b834c03218f6e330bc0594"
+          }
+        }
+      },
+      {
+        "name": "operator-1",
+        "result_fields": {
+          "record": {
+            "authority": "kernel",
+            "driver_epoch": 0,
+            "worker_generation": 0,
+            "placement_revision": 1,
+            "placement": "sha256:142c684d0c348d5bc55ab1eb1e6165cbf576b9e0e1b834c03218f6e330bc0594",
+            "native_mode": "off",
+            "mode_revision": 1,
+            "paseo_placement": {
+              "project_ref": "p",
+              "workspace_ref": "w"
+            }
+          }
+        }
+      },
+      {
+        "name": "move-1",
+        "result_fields": {
+          "placement_revision": 2
+        }
+      },
+      {
+        "name": "bare-2",
+        "result_fields": {
+          "record": {
+            "authority": "kernel",
+            "driver_epoch": 0,
+            "worker_generation": 0,
+            "placement_revision": 2,
+            "placement": "sha256:10b8e498e4949501d7b64ff423f5c5f057ede6743b1b6582aff98da3df798522"
+          }
+        }
+      },
+      {
+        "name": "operator-2",
+        "result_fields": {
+          "record": {
+            "authority": "kernel",
+            "driver_epoch": 0,
+            "worker_generation": 0,
+            "placement_revision": 2,
+            "placement": "sha256:10b8e498e4949501d7b64ff423f5c5f057ede6743b1b6582aff98da3df798522",
+            "native_mode": "off",
+            "mode_revision": 1,
+            "paseo_placement": {
+              "project_ref": "ab",
+              "workspace_ref": "c"
+            }
+          }
+        }
+      },
+      {
+        "name": "move-2",
+        "result_fields": {
+          "placement_revision": 3
+        }
+      },
+      {
+        "name": "bare-3",
+        "result_fields": {
+          "record": {
+            "authority": "kernel",
+            "driver_epoch": 0,
+            "worker_generation": 0,
+            "placement_revision": 3,
+            "placement": "sha256:cb51c47f3c4f85d2e293dbf06c08a117c75eaa1a3b6f9a35ff4d947cbabed003"
+          }
+        }
+      },
+      {
+        "name": "operator-3",
+        "result_fields": {
+          "record": {
+            "authority": "kernel",
+            "driver_epoch": 0,
+            "worker_generation": 0,
+            "placement_revision": 3,
+            "placement": "sha256:cb51c47f3c4f85d2e293dbf06c08a117c75eaa1a3b6f9a35ff4d947cbabed003",
+            "native_mode": "off",
+            "mode_revision": 1,
+            "paseo_placement": {
+              "project_ref": "a",
+              "workspace_ref": "bc"
+            }
+          }
+        }
+      },
+      {
+        "name": "move-3",
+        "result_fields": {
+          "placement_revision": 4
+        }
+      },
+      {
+        "name": "bare-4",
+        "result_fields": {
+          "record": {
+            "authority": "kernel",
+            "driver_epoch": 0,
+            "worker_generation": 0,
+            "placement_revision": 4,
+            "placement": "sha256:0beaab17c7a20d8d4173640b96f8785e27ad756cc7c8488feb442d94fdd27bf8"
+          }
+        }
+      },
+      {
+        "name": "operator-4",
+        "result_fields": {
+          "record": {
+            "authority": "kernel",
+            "driver_epoch": 0,
+            "worker_generation": 0,
+            "placement_revision": 4,
+            "placement": "sha256:0beaab17c7a20d8d4173640b96f8785e27ad756cc7c8488feb442d94fdd27bf8",
+            "native_mode": "off",
+            "mode_revision": 1,
+            "paseo_placement": {
+              "project_ref": "c",
+              "workspace_ref": "ab"
+            }
+          }
+        }
+      },
+      {
+        "name": "move-4",
+        "result_fields": {
+          "placement_revision": 5
+        }
+      },
+      {
+        "name": "bare-5",
+        "result_fields": {
+          "record": {
+            "authority": "kernel",
+            "driver_epoch": 0,
+            "worker_generation": 0,
+            "placement_revision": 5,
+            "placement": "sha256:17f2d7b50c2272c5f0efb2254fc32770c41d86b0cbb408fb455e8ce0c7b621a5"
+          }
+        }
+      },
+      {
+        "name": "operator-5",
+        "result_fields": {
+          "record": {
+            "authority": "kernel",
+            "driver_epoch": 0,
+            "worker_generation": 0,
+            "placement_revision": 5,
+            "placement": "sha256:17f2d7b50c2272c5f0efb2254fc32770c41d86b0cbb408fb455e8ce0c7b621a5",
+            "native_mode": "off",
+            "mode_revision": 1,
+            "paseo_placement": {
+              "project_ref": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+              "workspace_ref": "Az09._:-"
+            }
+          }
+        }
+      },
+      {
+        "name": "quote-project_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "quote-workspace_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "backslash-project_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "backslash-workspace_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "control-project_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "control-workspace_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "non-ascii-project_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "non-ascii-workspace_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "empty-project_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "empty-workspace_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "long-project_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      },
+      {
+        "name": "long-workspace_ref",
+        "error_code": "invalid_params",
+        "writes_nothing": true
+      }
+    ]
+  }
+}

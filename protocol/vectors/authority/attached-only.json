@@ -6,7 +6,7 @@
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
         "roles": [
           {
@@ -26,21 +26,21 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "bob",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -77,12 +77,6 @@
         }
       },
       "sessions": [
-        {
-          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
-          "member_id": "alice",
-          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
-          "epoch": 1
-        },
         {
           "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
           "member_id": "bob",
@@ -153,7 +147,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-1"
+            "handle": "agent-1"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "b-unattached"
@@ -167,7 +161,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 1,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-a1"
         }
       },
@@ -181,7 +177,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-1"
+            "handle": "agent-1"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "b-bound"
@@ -195,7 +191,9 @@
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "worker_generation": 2,
-          "expected_mode_revision": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
           "operation_id": "op-a2"
         }
       },
@@ -209,7 +207,7 @@
           "member_id": "alice",
           "binding": {
             "kind": "paseo",
-            "agent_id": "agent-1"
+            "handle": "agent-1"
           },
           "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "b-revoked"

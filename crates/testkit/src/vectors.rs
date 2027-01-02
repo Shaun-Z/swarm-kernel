@@ -18,19 +18,22 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
-use swarm_kernel_core::ErrorCode;
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits};
-use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
+use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId};
 use swarm_kernel_core::traits::{MonoMs, RandomError, RandomSource, WallMs};
+use swarm_kernel_core::{ErrorCode, KernelError};
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::envelope::{self, Envelope, Method};
 use swarm_kernel_proto::frame::{FrameDecoder, FrameError, PRE_AUTH_MAX_FRAME};
-use swarm_kernel_proto::handshake::{AuthResult, HelloParams, HelloResult, Version, transcript};
-use swarm_kernel_proto::preauth::{KernelHello, PreAuth, PreAuthStep, TokenVerifier};
+use swarm_kernel_proto::handshake::{
+    HelloParams, HelloResult, Principal, PrincipalKind, Version, transcript,
+};
+use swarm_kernel_proto::preauth::{KernelHello, Login, PreAuth, PreAuthStep, TokenVerifier};
 use swarm_kernel_proto::wire::{
     DeliveryResolveParams, DriverReconcileParams, DriverReportParams, Outcome, ResolveAction,
 };
+use swarm_kernel_server::conn::{Connection, Step};
 
 use crate::sim::{Caller, DeliverySim, ReportOutcome, SimError, SimOp, reachable};
 
@@ -126,6 +129,100 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+/// What a case of `input.cases` can say about its own outcome.
+pub const CASE_EXPECTATIONS: [&str; 10] = [
+    "accepted",
+    "driver_must_report_evidence",
+    "error_code",
+    "expected",
+    "expected_allowed",
+    "expected_delegable",
+    "expected_error",
+    "expected_ok",
+    "expected_reason",
+    "expected_reply_to",
+];
+
+/// Everything else that a case can have.
+const CASE_MEMBERS: [&str; 51] = [
+    "allowed_pools",
+    "ancestor_active",
+    "auth_frame",
+    "auth_result",
+    "authenticated_connections",
+    "before_login",
+    "caller",
+    "caller_role",
+    "capability",
+    "ceiling",
+    "child_pool",
+    "clock_events",
+    "delegated_generator",
+    "driver_capabilities",
+    "driver_observations",
+    "file_content",
+    "fixture",
+    "from",
+    "id",
+    "initial_state",
+    "kernel_home",
+    "link_grants",
+    "member",
+    "member_grants",
+    "member_origin",
+    "method",
+    "monotonic_elapsed_ms",
+    "name",
+    "observation",
+    "observations",
+    "operation",
+    "operations",
+    "pad_trailing_ascii_space_to_bytes",
+    "params",
+    "parent_member_id",
+    "platform",
+    "policy",
+    "reply_to",
+    "request",
+    "requested_grants",
+    "requires",
+    "role",
+    "scope",
+    "sender",
+    "setup_operations",
+    "steps",
+    "target_message",
+    "thread_id",
+    "to",
+    "utf8_bytes",
+    "viewer_member",
+];
+
+/// Every member of a case is known and every case has an expectation, its own or one of the
+/// vector, which then covers all its cases. The adapters read a case by the names they know,
+/// so without this a misspelled expectation would check nothing.
+fn cases_say_what_they_expect(v: &Vector) -> R {
+    let cases = v.input.get("cases").and_then(Value::as_array);
+    let of_all = v.expected.as_object().into_iter().flat_map(|e| e.keys());
+    let covered = of_all.into_iter().any(|k| k != "all_cases_match");
+    for (i, case) in cases.into_iter().flatten().enumerate() {
+        let Some(case) = case.as_object() else {
+            continue;
+        };
+        let own = |k: &String| CASE_EXPECTATIONS.contains(&k.as_str());
+        if let Some(k) = case
+            .keys()
+            .find(|k| !own(k) && !CASE_MEMBERS.contains(&k.as_str()))
+        {
+            return Err(format!("case {i}: unknown member `{k}`"));
+        }
+        if !covered && !case.keys().any(own) {
+            return Err(format!("case {i} expects nothing"));
+        }
+    }
+    Ok(())
+}
+
 /// Runs one vector; service-layer vectors run on [`MemoryStore`](crate::store::MemoryStore).
 pub fn run(vector: &Vector) -> Verdict {
     run_with::<crate::store::MemoryStore>(vector)
@@ -156,16 +253,41 @@ pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
             None => return Verdict::Deferred("no shadow adapter for this vector id"),
         },
         // Protocol 0.3 step vectors (SPEC §14.1, §14.2; P3-5 runner extensions).
-        "version" | "authority" | "operator" | "member" | "intent" | "availability" => {
+        // `swarm`: `swarm.create` and created Swarms (SPEC §15.5, §15.12; H1-3).
+        "version" | "authority" | "operator" | "credential" | "member" | "intent"
+        | "availability" | "swarm" => crate::vectors_authority::run::<S>(vector),
+        // Protocol 0.4 policy step vectors (SPEC §15.6, §15.7; H1-1) use the 0.3 step
+        // runner: their methods (`driver.attach`, `capability.check`) need 0.3.
+        "policy" if vector.id.starts_with("policy-v04-") && vector.input.get("steps").is_some() => {
             crate::vectors_authority::run::<S>(vector)
         }
+        "policy" if vector.id.starts_with("policy-v04-") => {
+            match crate::vectors_policy::run::<S>(vector) {
+                Some(r) => r,
+                None => crate::vectors_service::run::<S>(vector).unwrap_or_else(|| {
+                    Err(format!(
+                        "{}: no adapter for this 0.4 policy vector",
+                        vector.id
+                    ))
+                }),
+            }
+        }
         "driver" if single_delivery_cases(&vector.input) => run_driver_cases(vector),
+        // Pull-only sessions (SPEC §15.4, §15.14; H1-4) are step vectors of the 0.3 runner,
+        // recognised by the `authority` of their fixture.
+        "message"
+            if vector.input.get("steps").is_some()
+                && vector.input.pointer("/fixture/authority").is_some() =>
+        {
+            crate::vectors_authority::run::<S>(vector)
+        }
         "policy" | "message" | "driver" => match crate::vectors_service::run::<S>(vector) {
             Some(r) => r,
             None => return Verdict::Deferred("no service-layer adapter for this vector id"),
         },
         _ => Err(format!("unknown area `{}`", vector.area)),
     };
+    let result = result.and_then(|()| cases_say_what_they_expect(vector));
     let divergent = KNOWN_DIVERGENT
         .iter()
         .find(|(id, _)| *id == vector.id)
@@ -293,6 +415,18 @@ impl<'a> Expect<'a> {
         } else {
             Err(format!("runner does not check expected keys {unknown:?}"))
         }
+    }
+}
+
+/// An expectation whose members are read by name: one that is none of `keys` is never
+/// passed unchecked.
+pub(crate) fn only(what: &str, value: &Value, keys: &[&str]) -> R {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("{what}: not an object"))?;
+    match map.keys().find(|k| !keys.contains(&k.as_str())) {
+        None => Ok(()),
+        Some(k) => Err(format!("{what}: runner does not check {k:?}")),
     }
 }
 
@@ -442,14 +576,24 @@ impl RandomSource for BytesRandom {
     }
 }
 
-struct Tokens(Vec<([u8; 32], AuthResult)>);
+/// The tokens that somebody has, and whether the ledger with them can be read.
+struct Tokens(Vec<([u8; 32], Principal)>, bool);
 
 impl TokenVerifier for Tokens {
-    fn verify(&self, token: &[u8; 32]) -> Option<AuthResult> {
-        self.0
-            .iter()
-            .find(|(t, _)| t == token)
-            .map(|(_, r)| r.clone())
+    fn verify(&self, token: &[u8; 32]) -> Option<Login> {
+        let (_, principal) = self.0.iter().find(|(t, _)| self.1 && t == token)?;
+        Some(Login {
+            principal: principal.clone(),
+            scopes: Vec::new(),
+        })
+    }
+
+    fn refusal(&self) -> KernelError {
+        if self.1 {
+            KernelError::Unauthenticated
+        } else {
+            KernelError::NOT_READ
+        }
     }
 }
 
@@ -481,7 +625,7 @@ fn handshake_ctx(ctx: &Value) -> Result<HandshakeCtx, String> {
                     .ok_or_else(|| "version".to_owned())
             })
             .collect::<Result<Vec<_>, _>>()?,
-        None => vec![Version::V0_1],
+        None => swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
     };
     let instance =
         KernelInstanceId::parse(s(&["discovery_file", "kernel_instance_id"]).unwrap_or(DEFAULT_ID))
@@ -510,24 +654,15 @@ fn handshake_ctx(ctx: &Value) -> Result<HandshakeCtx, String> {
         if let Some(text) = t.as_str() {
             // A bare token: issued to a default driver principal.
             let token = b64::decode_32(text).map_err(|e| format!("{e:?}"))?;
-            let result = serde_json::from_value(serde_json::json!({
-                "principal": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS"},
-                "scopes": ["swarm_0123456789ABCDEFGHJKMNPQRS"]}))
-            .map_err(|e| e.to_string())?;
-            tokens.push((token, result));
+            let id = "drv_0123456789ABCDEFGHJKMNPQRS".to_owned();
+            tokens.push((token, Principal::new(PrincipalKind::Driver, id, None)));
             continue;
         }
         let token = b64::decode_32(t.get("token").and_then(Value::as_str).ok_or("token")?)
             .map_err(|e| format!("{e:?}"))?;
-        let mut result = Map::new();
-        result.insert(
-            "principal".into(),
-            t.get("principal").cloned().ok_or("principal")?,
-        );
-        result.insert("scopes".into(), t.get("scopes").cloned().ok_or("scopes")?);
-        let result: AuthResult =
-            serde_json::from_value(Value::Object(result)).map_err(|e| e.to_string())?;
-        tokens.push((token, result));
+        let principal = t.get("principal").cloned().ok_or("principal")?;
+        let principal = serde_json::from_value(principal).map_err(|e| e.to_string())?;
+        tokens.push((token, principal));
     }
     Ok(HandshakeCtx {
         kernel: KernelHello {
@@ -538,7 +673,10 @@ fn handshake_ctx(ctx: &Value) -> Result<HandshakeCtx, String> {
             secret,
         },
         nonce: BytesRandom(nonce),
-        tokens: Tokens(tokens),
+        tokens: Tokens(
+            tokens,
+            ctx.get("ledger_unread").and_then(Value::as_bool) != Some(true),
+        ),
     })
 }
 
@@ -573,7 +711,7 @@ fn run_handshake(v: &Vector) -> R {
             }
             // As a `hello.client_nonce`, before authentication.
             let hello = serde_json::json!({"id": 1, "method": "hello", "params": {
-                "versions": ["0.1"], "role": "driver", "capabilities": [], "client_nonce": text}});
+                "versions": ["0.4"], "role": "driver", "capabilities": [], "client_nonce": text}});
             let mut pre = PreAuth::new(ctx.kernel.clone()).ok_or("kernel config")?;
             let step = pre.on_payload(hello.to_string().as_bytes(), &ctx.nonce, &ctx.tokens);
             let PreAuthStep::Close { reply: Some(reply) } = step else {
@@ -598,7 +736,7 @@ fn run_handshake(v: &Vector) -> R {
     let version = ctx_value
         .get("version")
         .and_then(Value::as_str)
-        .unwrap_or("0.1");
+        .unwrap_or("0.4");
     let hello_done = ctx_value
         .get("hello_completed")
         .and_then(Value::as_bool)
@@ -610,6 +748,16 @@ fn run_handshake(v: &Vector) -> R {
         let want_auth = exp.bool("authenticated");
         let want_close = exp.bool("close_connection");
         for case in cases {
+            // What the vector says of all its cases, no case contradicts.
+            for (key, all) in [
+                ("authenticated", want_auth),
+                ("close_connection", want_close),
+            ] {
+                let own = case.get("expected").and_then(|e| e.get(key)?.as_bool());
+                if own.is_some() && all.is_some() {
+                    check(key, own, all)?;
+                }
+            }
             let name = case
                 .get("name")
                 .and_then(Value::as_str)
@@ -690,6 +838,10 @@ fn run_handshake(v: &Vector) -> R {
     if let Some(want) = exp.get("kernel_response") {
         let reply = replies.last().ok_or("no kernel response")?;
         let got: Value = serde_json::from_slice(reply).map_err(|e| e.to_string())?;
+        only("kernel_response", want, &["id", "error"])?;
+        if let Some(error) = want.get("error") {
+            only("kernel_response.error", error, &["code", "message", "data"])?;
+        }
         // `message` text is not normative; compare id, code and data.
         check("response id", got.get("id"), want.get("id"))?;
         let (g, w) = (got.get("error"), want.get("error"));
@@ -719,14 +871,12 @@ fn run_handshake(v: &Vector) -> R {
         let r = hello_result.as_ref().ok_or("no hello result")?;
         check("proof", b64::encode(&r.proof.0), want.to_owned())?;
     }
-    if let PreAuthStep::Authenticated { session, .. } = &last {
-        let auth = serde_json::to_value(&session.auth).map_err(|e| e.to_string())?;
-        if let Some(want) = exp.get("principal") {
-            check("principal", auth.get("principal"), Some(want))?;
-        }
-        if let Some(want) = exp.get("scopes") {
-            check("scopes", auth.get("scopes"), Some(want))?;
-        }
+    if let PreAuthStep::Authenticated { session, .. } = &last
+        && let Some(want) = exp.get("principal")
+    {
+        let principal = &session.auth.principal;
+        let principal = serde_json::to_value(principal).map_err(|e| e.to_string())?;
+        check("principal", &principal, want)?;
     }
     let mut forbidden: Vec<String> = exp
         .get("forbidden_substrings")
@@ -847,6 +997,40 @@ fn handshake_case(
 // ---------------------------------------------------------------------------------
 // errors/ (envelope-level vectors only)
 
+/// What a kernel writes for the envelope error `err` of `request`, on a connection that is
+/// logged in, or with `before_login` on a new one: its `data` and that the connection closes.
+fn in_frames(case: &Value, request: &Value, err: &envelope::DecodeError, local: &Expect) -> R {
+    let before_login = case.get("before_login").and_then(Value::as_bool) == Some(true);
+    let ctx = handshake_ctx(&Value::Object(Map::new()))?;
+    let mut conn = if before_login {
+        Connection::new(PreAuth::new(ctx.kernel.clone()).ok_or("kernel config")?)
+    } else {
+        let op = OperatorId::parse("op_0123456789ABCDEFGHJKMNPQRS").map_err(|e| e.to_string())?;
+        Connection::authenticated(swarm_kernel_server::caller::Caller::operator(op, []))
+    };
+    let step = conn.on_payload(request.to_string().as_bytes(), &ctx.nonce, &ctx.tokens);
+    let Step::Respond { reply, close: true } = step else {
+        return Err(format!("not closed: {step:?}"));
+    };
+    let error = match reply.as_deref().map(envelope::decode) {
+        None => None,
+        Some(Ok(Envelope::Error { id, error })) => {
+            check("id", Some(id), err.id)?;
+            Some(error)
+        }
+        Some(other) => return Err(format!("not an error: {other:?}")),
+    };
+    check("written", error.is_some(), err.id.is_some())?;
+    let data = error.and_then(|e| e.data).map(Value::Object);
+    if let Some(want) = local.get("error_data") {
+        check("error_data", data.as_ref(), Some(want))?;
+    }
+    if local.bool("error_data_absent") == Some(true) {
+        check("error_data", data.as_ref(), None)?;
+    }
+    Ok(())
+}
+
 fn run_errors(v: &Vector) -> Option<R> {
     let exp = match Expect::new(&v.expected) {
         Ok(e) => e,
@@ -884,6 +1068,7 @@ fn run_errors(v: &Vector) -> Option<R> {
                 let err = envelope::decode(request.to_string().as_bytes())
                     .err()
                     .ok_or_else(|| format!("{name}: accepted"))?;
+                in_frames(case, request, &err, &local).map_err(|e| format!("{name}: {e}"))?;
                 let written = err.id.is_some();
                 check(
                     &format!("{name}: response_written"),
@@ -1014,12 +1199,10 @@ fn parse_ops(op: &Value, caller: Caller, by_holder: bool) -> Result<Vec<SimOp>, 
     if let Some(name) = op.get("op").and_then(Value::as_str) {
         let epoch = op.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0);
         return Ok(vec![match name {
-            "enqueue" => SimOp::Enqueue,
             "deadline_elapsed" => SimOp::Deadline,
             "authorization_lost" => SimOp::AuthorizationLost,
             "lease_lapsed" | "lease_ttl_elapsed" => SimOp::LeaseLapsed,
-            "kernel_restart_and_grace_elapsed" => SimOp::GraceExpired,
-            "kernel_restart_within_grace" => SimOp::RestartWithinGrace,
+            "kernel_restart" => SimOp::Restart,
             // 39b6938 implements this path as reconcile evidence `refused`.
             "reconcile_failed_per_adr_034151" => SimOp::Reconcile {
                 lease_epoch: epoch,
@@ -1066,11 +1249,14 @@ fn parse_ops(op: &Value, caller: Caller, by_holder: bool) -> Result<Vec<SimOp>, 
         }
         Method::DeliveryResolve => {
             let p: DeliveryResolveParams = envelope::typed_checked(params).map_err(bad)?;
-            let requeue = match p.action {
-                ResolveAction::Abandon => None,
-                ResolveAction::Requeue => Some(p.accept_duplicate.unwrap_or(false)),
+            let event = match p.action {
+                ResolveAction::Abandon => DeliveryEvent::OperatorAbandon,
+                ResolveAction::Cancel => DeliveryEvent::OperatorCancel,
+                ResolveAction::Requeue => DeliveryEvent::OperatorRequeue {
+                    accept_duplicate: p.accept_duplicate.unwrap_or(false),
+                },
             };
-            vec![SimOp::Resolve { caller, requeue }]
+            vec![SimOp::Resolve { caller, event }]
         }
         other => {
             return Err(format!(
@@ -1151,10 +1337,7 @@ fn run_state_machine(v: &Vector) -> R {
         for t in transitions {
             let from = t.get("from").and_then(Value::as_str).ok_or("from")?;
             let to = t.get("to").and_then(Value::as_str).ok_or("to")?;
-            let (Some(from_s), Some(to_s)) = (DeliveryState::parse(from), DeliveryState::parse(to))
-            else {
-                continue; // `consumed` is not a state in 0.1: unreachable by construction
-            };
+            let (from_s, to_s) = (state(from)?, state(to)?);
             let flags: Vec<bool> = match t.get("outcome_unknown").and_then(Value::as_bool) {
                 Some(f) => vec![f],
                 None => vec![false, true],
@@ -1278,6 +1461,17 @@ fn run_sequence(seq: &Value, exp: &Expect<'_>, inherited_caps: Option<&Value>) -
         all_ok &= result.is_ok();
         let n = i.saturating_add(1);
         if let Some(want) = exp.get(&format!("intermediate_after_op_{n}")) {
+            let known = [
+                "delivery_id",
+                "state",
+                "outcome_unknown",
+                "lease_epoch",
+                "lease_open",
+            ];
+            only(&format!("after op {n}"), want, &known)?;
+            if let Some(id) = want.get("delivery_id") {
+                check("delivery_id", init.get("delivery_id"), Some(id))?;
+            }
             check_snapshot(&sim, want).map_err(|e| format!("after op {n}: {e}"))?;
         }
         if let Some(name) = op.get("name").and_then(Value::as_str)
@@ -1380,9 +1574,8 @@ fn run_case(case: &Value, all_rejected: bool, remains: Option<DeliveryState>) ->
     let Some(_) = case.get("operation").or_else(|| case.get("clock_events")) else {
         let from = case.get("from").and_then(Value::as_str).ok_or("from")?;
         let to = case.get("to").and_then(Value::as_str).ok_or("to")?;
-        if let (Some(f), Some(t)) = (DeliveryState::parse(from), DeliveryState::parse(to))
-            && [false, true].iter().any(|u| reachable(f, *u, t))
-        {
+        let (f, t) = (state(from)?, state(to)?);
+        if [false, true].iter().any(|u| reachable(f, *u, t)) {
             return Err(format!("{from} -> {to} is reachable"));
         }
         return Ok(());

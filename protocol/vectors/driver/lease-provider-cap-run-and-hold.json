@@ -5,8 +5,9 @@
  "description": "SPEC f5aedfd \u00a77.1 \u2014 only a recipient the driver last reported running/awaiting_permission bypasses the provider cap; initializing counts itself and is blocked; a handed_off hold counts toward the cap without bypassing it until a running report. [ATK-010]",
  "input": {
   "fixture": {
+   "attached": true,
    "policy": {
-    "format": 1,
+    "format": 2,
     "orchestrator_member_id": "lead",
     "roles": [
      {
@@ -26,26 +27,26 @@
      {
       "member_id": "lead",
       "role_id": "orchestrator",
-      "provider": "claude"
+      "pool": "claude"
      },
      {
       "member_id": "alice",
       "role_id": "worker",
-      "provider": "codex"
+      "pool": "codex"
      },
      {
       "member_id": "bob",
       "role_id": "worker",
-      "provider": "codex"
+      "pool": "codex"
      },
      {
       "member_id": "carol",
       "role_id": "worker",
-      "provider": "codex"
+      "pool": "codex"
      }
     ],
     "concurrency": {
-     "per_provider": {
+     "pools": {
       "codex": 1
      },
      "expiry_minutes": 30
@@ -180,6 +181,7 @@
    {
     "name": "running_bypasses_cap",
     "fixture": {
+     "attached": true,
      "occupancy": [
       {
        "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
@@ -213,6 +215,7 @@
    {
     "name": "awaiting_permission_bypasses_cap",
     "fixture": {
+     "attached": true,
      "occupancy": [
       {
        "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
@@ -246,6 +249,7 @@
    {
     "name": "initializing_counts_and_blocks",
     "fixture": {
+     "attached": true,
      "occupancy": [
       {
        "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
@@ -310,6 +314,7 @@
    {
     "name": "handoff_hold_counts_until_running",
     "fixture": {
+     "attached": true,
      "occupancy": []
     },
     "steps": [

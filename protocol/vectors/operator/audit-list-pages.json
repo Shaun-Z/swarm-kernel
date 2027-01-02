@@ -1,0 +1,336 @@
+{
+  "id": "operator-audit-list-pages",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "The pages of audit.list go back in time. Events that are written between two pages, of this Swarm or of another one, move nothing: no event comes twice and none is missing. They are at the top of the next listing.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 2,
+        "roles": [
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "alice",
+            "role_id": "worker"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker"
+          }
+        ],
+        "concurrency": {
+          "pools": {},
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        },
+        "swarm_1123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "outsider": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "lifecycle"
+          ]
+        },
+        "foreign": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "lifecycle"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "audit": [
+        {
+          "at_ms": 1699999991000,
+          "kind": "message.admitted",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 0",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1700000000000,
+          "kind": "swarm.created",
+          "actor": "op_1123456789ABCDEFGHJKMNPQRS",
+          "detail": "x",
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1699999991001,
+          "kind": "message.admitted",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 1",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1699999991002,
+          "kind": "message.admitted",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 2",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1700000000000,
+          "kind": "operator.grant.consumed",
+          "actor": "op_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "y"
+        },
+        {
+          "at_ms": 1699999991003,
+          "kind": "message.admitted",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 3",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "at_ms": 1699999991004,
+          "kind": "message.admitted",
+          "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "detail": "number 4",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "one",
+        "caller": "operator",
+        "method": "audit.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 2
+        }
+      },
+      {
+        "name": "attach",
+        "caller": "driver",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "attach"
+        },
+        "connection": "driver"
+      },
+      {
+        "name": "attach-foreign",
+        "caller": "foreign",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "binding_kinds": [
+            "paseo"
+          ],
+          "operation_id": "attach-foreign"
+        },
+        "connection": "foreign"
+      },
+      {
+        "name": "two",
+        "caller": "operator",
+        "method": "audit.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 2,
+          "use_cursor_from": "one"
+        }
+      },
+      {
+        "name": "three",
+        "caller": "operator",
+        "method": "audit.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 2,
+          "use_cursor_from": "two"
+        }
+      },
+      {
+        "name": "again",
+        "caller": "operator",
+        "method": "audit.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 2,
+          "use_cursor_from": "one"
+        }
+      },
+      {
+        "name": "new",
+        "caller": "operator",
+        "method": "audit.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 2
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "one",
+        "result_has": [
+          "next_cursor"
+        ],
+        "result_fields": {
+          "entries": [
+            {
+              "at_ms": 1699999991004,
+              "kind": "message.admitted",
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 4"
+            },
+            {
+              "at_ms": 1699999991003,
+              "kind": "message.admitted",
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 3"
+            }
+          ]
+        }
+      },
+      {
+        "name": "two",
+        "result_has": [
+          "next_cursor"
+        ],
+        "result_fields": {
+          "entries": [
+            {
+              "at_ms": 1699999991002,
+              "kind": "message.admitted",
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 2"
+            },
+            {
+              "at_ms": 1699999991001,
+              "kind": "message.admitted",
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 1"
+            }
+          ]
+        }
+      },
+      {
+        "name": "three",
+        "result_absent": [
+          "next_cursor"
+        ],
+        "result_fields": {
+          "entries": [
+            {
+              "at_ms": 1699999991000,
+              "kind": "message.admitted",
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 0"
+            }
+          ]
+        }
+      },
+      {
+        "name": "again",
+        "result_fields": {
+          "entries": [
+            {
+              "at_ms": 1699999991002,
+              "kind": "message.admitted",
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 2"
+            },
+            {
+              "at_ms": 1699999991001,
+              "kind": "message.admitted",
+              "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "detail": "number 1"
+            }
+          ]
+        }
+      },
+      {
+        "name": "new",
+        "result_fields": {
+          "entries.0.kind": "driver.attached",
+          "entries.1": {
+            "at_ms": 1699999991004,
+            "kind": "message.admitted",
+            "actor": "drv_0123456789ABCDEFGHJKMNPQRS",
+            "detail": "number 4"
+          }
+        }
+      }
+    ]
+  }
+}

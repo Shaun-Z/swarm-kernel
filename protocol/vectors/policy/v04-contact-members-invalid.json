@@ -1,0 +1,348 @@
+{
+  "id": "policy-v04-contact-members-invalid",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 \u2014 contact_members must list distinct current policy members, at most 16; unknown member, duplicate and 17 entries are invalid_params with policy unchanged. [ATK-050]",
+  "input": {
+    "fixture": {
+      "policy": null,
+      "policy_revision": 0,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "cases": [
+      {
+        "name": "unknown_member",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "m0",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m1",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m2",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m3",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m4",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m5",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m6",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m7",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m8",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m9",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m10",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m11",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m12",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m13",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m14",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m15",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m16",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {},
+            "expiry_minutes": 30
+          },
+          "contact_members": [
+            "ghost"
+          ]
+        }
+      },
+      {
+        "name": "duplicate_member",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "m0",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m1",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m2",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m3",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m4",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m5",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m6",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m7",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m8",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m9",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m10",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m11",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m12",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m13",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m14",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m15",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m16",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {},
+            "expiry_minutes": 30
+          },
+          "contact_members": [
+            "m0",
+            "m0"
+          ]
+        }
+      },
+      {
+        "name": "seventeen_entries",
+        "policy": {
+          "format": 2,
+          "roles": [
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "m0",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m1",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m2",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m3",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m4",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m5",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m6",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m7",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m8",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m9",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m10",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m11",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m12",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m13",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m14",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m15",
+              "role_id": "worker"
+            },
+            {
+              "member_id": "m16",
+              "role_id": "worker"
+            }
+          ],
+          "concurrency": {
+            "pools": {},
+            "expiry_minutes": 30
+          },
+          "contact_members": [
+            "m0",
+            "m1",
+            "m2",
+            "m3",
+            "m4",
+            "m5",
+            "m6",
+            "m7",
+            "m8",
+            "m9",
+            "m10",
+            "m11",
+            "m12",
+            "m13",
+            "m14",
+            "m15",
+            "m16"
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_error_code": "invalid_params",
+    "policy_unchanged": true
+  }
+}

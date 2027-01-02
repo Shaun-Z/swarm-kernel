@@ -1,0 +1,161 @@
+{
+  "id": "attach-shapes-exclusive",
+  "spec_section": "15.4",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.4: driver.attach names the binding_kinds it serves. Without them, with the mode revision of 0.3 in their place or beside them, it is invalid_params and stores nothing.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 2,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "pool": "claude"
+          }
+        ],
+        "concurrency": {
+          "pools": {
+            "claude": 1
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "driver_b": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      }
+    },
+    "steps": [
+      {
+        "name": "both",
+        "connection": "x",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "operation_id": "op-both",
+          "binding_kinds": [
+            "com.example.chat"
+          ],
+          "expected_mode_revision": 1
+        }
+      },
+      {
+        "name": "neither",
+        "connection": "x",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "operation_id": "op-neither"
+        }
+      },
+      {
+        "name": "v04",
+        "connection": "x",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "operation_id": "op-v04",
+          "binding_kinds": [
+            "com.example.chat"
+          ]
+        }
+      },
+      {
+        "name": "v03",
+        "connection": "y",
+        "caller": "driver_b",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "operation_id": "op-v03",
+          "expected_mode_revision": 1
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "both",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "neither",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "v04",
+        "result_has": [
+          "driver_epoch"
+        ]
+      },
+      {
+        "name": "v03",
+        "error_code": "invalid_params"
+      }
+    ],
+    "attachments": {
+      "swarm_0123456789ABCDEFGHJKMNPQRS": {
+        "drv_0123456789ABCDEFGHJKMNPQRS": {
+          "attach_epoch": 1,
+          "worker_generation": 1,
+          "kinds": [
+            "com.example.chat"
+          ]
+        }
+      }
+    },
+    "audit_counts": {
+      "driver.attached": 1
+    }
+  }
+}

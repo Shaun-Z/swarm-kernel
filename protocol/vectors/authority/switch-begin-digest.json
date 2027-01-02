@@ -6,8 +6,11 @@
   "input": {
     "fixture": {
       "policy": {
-        "format": 1,
+        "format": 2,
         "orchestrator_member_id": "lead",
+        "contact_members": [
+          "lead"
+        ],
         "roles": [
           {
             "role_id": "orchestrator",
@@ -18,6 +21,9 @@
               {
                 "capability": "team.message",
                 "scope": "*"
+              },
+              {
+                "capability": "swarm.terminate"
               }
             ]
           },
@@ -35,22 +41,22 @@
           {
             "member_id": "lead",
             "role_id": "orchestrator",
-            "provider": "claude"
+            "pool": "claude"
           },
           {
             "member_id": "alice",
             "role_id": "worker",
-            "provider": "codex"
+            "pool": "codex"
           },
           {
             "member_id": "kid",
             "role_id": "worker",
-            "provider": "codex",
+            "pool": "codex",
             "parent_member_id": "lead"
           }
         ],
         "concurrency": {
-          "per_provider": {
+          "pools": {
             "claude": 1,
             "codex": 4
           },
@@ -70,6 +76,9 @@
           "id": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "other": {
@@ -77,6 +86,9 @@
           "id": "op_1123456789ABCDEFGHJKMNPQRS",
           "scopes": [
             "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ext.paseo"
           ]
         },
         "driver_a": {
@@ -112,11 +124,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-b",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-b",
@@ -145,7 +157,7 @@
                 "kid"
               ],
               "parentless_generated": [],
-              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
               "confirmed_differences": [
                 "round_robin_order"
               ],
@@ -159,11 +171,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-stale",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-stale",
@@ -192,7 +204,7 @@
                 "kid"
               ],
               "parentless_generated": [],
-              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
               "confirmed_differences": [
                 "round_robin_order"
               ],
@@ -206,11 +218,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-missing",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-missing",
@@ -239,7 +251,7 @@
               "parentless_generated": [
                 "ghost"
               ],
-              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
               "confirmed_differences": [
                 "round_robin_order"
               ],
@@ -253,11 +265,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-parentless",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-parentless",
@@ -288,7 +300,7 @@
               "parentless_generated": [
                 "ghost"
               ],
-              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
               "confirmed_differences": [
                 "round_robin_order"
               ],
@@ -302,11 +314,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-drv-foreign",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-drv-foreign",
@@ -335,7 +347,7 @@
                 "kid"
               ],
               "parentless_generated": [],
-              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
               "confirmed_differences": [
                 "round_robin_order"
               ],
@@ -350,11 +362,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-drv-unknown",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-drv-unknown",
@@ -383,7 +395,7 @@
                 "kid"
               ],
               "parentless_generated": [],
-              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
               "confirmed_differences": [
                 "round_robin_order"
               ],
@@ -397,11 +409,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-native",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-native",
@@ -409,9 +421,6 @@
               "native_mode": "off",
               "expected_mode_revision": 0,
               "expected_policy_revision": 1,
-              "expected_lineage_revision": 0,
-              "expected_placement_revision": 0,
-              "expected_driver_epoch": 0,
               "drain_timeout_ms": 60000,
               "host": {
                 "control_revision": 7,
@@ -427,11 +436,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-drv-dup",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-drv-dup",
@@ -460,7 +469,7 @@
                 "kid"
               ],
               "parentless_generated": [],
-              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
               "confirmed_differences": [
                 "round_robin_order"
               ],
@@ -475,11 +484,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-dup",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-dup",
@@ -508,7 +517,7 @@
                 "kid"
               ],
               "parentless_generated": [],
-              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
               "confirmed_differences": [
                 "round_robin_order",
                 "round_robin_order"
@@ -523,11 +532,11 @@
         {
           "operator": "operator",
           "kind": "operation",
-          "method": "swarm.mode.begin",
+          "method": "paseo.swarm.mode.begin",
           "operation_id": "op-digest",
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "request": {
-            "method": "swarm.mode.begin",
+            "method": "paseo.swarm.mode.begin",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
               "operation_id": "op-digest",
@@ -573,7 +582,7 @@
       {
         "name": "no_grant",
         "caller": "other",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-other",
@@ -602,7 +611,7 @@
             "kid"
           ],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -615,7 +624,7 @@
       {
         "name": "dup",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-dup",
@@ -644,7 +653,7 @@
             "kid"
           ],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order",
             "round_robin_order"
@@ -658,7 +667,7 @@
       {
         "name": "no_drv",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-drv-none",
@@ -687,7 +696,7 @@
             "kid"
           ],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -698,7 +707,7 @@
       {
         "name": "dup_drv",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-drv-dup",
@@ -727,7 +736,7 @@
             "kid"
           ],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -741,7 +750,7 @@
       {
         "name": "stale",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-stale",
@@ -770,7 +779,7 @@
             "kid"
           ],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -783,7 +792,7 @@
       {
         "name": "native",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-native",
@@ -791,9 +800,6 @@
           "native_mode": "off",
           "expected_mode_revision": 0,
           "expected_policy_revision": 1,
-          "expected_lineage_revision": 0,
-          "expected_placement_revision": 0,
-          "expected_driver_epoch": 0,
           "drain_timeout_ms": 60000,
           "host": {
             "control_revision": 7,
@@ -808,7 +814,7 @@
       {
         "name": "foreign_drv",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-drv-foreign",
@@ -837,7 +843,7 @@
             "kid"
           ],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -851,7 +857,7 @@
       {
         "name": "unknown_drv",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-drv-unknown",
@@ -880,7 +886,7 @@
             "kid"
           ],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -893,7 +899,7 @@
       {
         "name": "missing",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-missing",
@@ -922,7 +928,7 @@
           "parentless_generated": [
             "ghost"
           ],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -935,7 +941,7 @@
       {
         "name": "parentless",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-parentless",
@@ -966,7 +972,7 @@
           "parentless_generated": [
             "ghost"
           ],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -979,7 +985,7 @@
       {
         "name": "digest",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-digest",
@@ -1021,7 +1027,7 @@
       {
         "name": "b",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-b",
@@ -1050,7 +1056,7 @@
             "kid"
           ],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -1063,7 +1069,7 @@
       {
         "name": "b_again",
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "op-b",
@@ -1092,7 +1098,7 @@
             "kid"
           ],
           "parentless_generated": [],
-          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "resulting_policy_digest": "sha256:01310b62b7fa7cf121e188196c4539ea6440d83980b99f4c37864805d37428d9",
           "confirmed_differences": [
             "round_robin_order"
           ],
@@ -1181,7 +1187,7 @@
     "operation_auth": [
       {
         "caller": "operator",
-        "method": "swarm.mode.begin",
+        "method": "paseo.swarm.mode.begin",
         "operation_id": "op-b",
         "auth_method": "token+passphrase"
       }

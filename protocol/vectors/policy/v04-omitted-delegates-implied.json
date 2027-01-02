@@ -1,0 +1,330 @@
+{
+  "id": "policy-v04-omitted-delegates-implied",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 delegation rule, including omitted-grant links (R2 item 8 / Lead probe 'omitted-grant link that widens'): an omitted-grants link delegates exactly what default rules imply (every core capability except swarm.spawn and swarm.terminate, unscoped; never an extension capability), equivalent to an explicit six-core list; scope subset rules exact. Case-based helper adapter: link_grants null = absent (default), requested_grants list; expected_delegable. [ATK-050, ATK-004]",
+  "input": {
+    "fixture": {
+      "policy": null,
+      "policy_revision": 0,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "cases": [
+      {
+        "name": "omitted_link_delegates_default_unscoped",
+        "link_grants": null,
+        "requested_grants": [
+          {
+            "capability": "team.message"
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "omitted_link_delegates_all_six_core",
+        "link_grants": null,
+        "requested_grants": [
+          {
+            "capability": "team.message"
+          },
+          {
+            "capability": "shell"
+          },
+          {
+            "capability": "web.search"
+          },
+          {
+            "capability": "web.fetch"
+          },
+          {
+            "capability": "files.read"
+          },
+          {
+            "capability": "files.write"
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "omitted_link_does_not_delegate_spawn",
+        "link_grants": null,
+        "requested_grants": [
+          {
+            "capability": "swarm.spawn"
+          }
+        ],
+        "expected_delegable": false
+      },
+      {
+        "name": "omitted_link_does_not_delegate_terminate",
+        "link_grants": null,
+        "requested_grants": [
+          {
+            "capability": "swarm.terminate"
+          }
+        ],
+        "expected_delegable": false
+      },
+      {
+        "name": "omitted_link_does_not_delegate_extension",
+        "link_grants": null,
+        "requested_grants": [
+          {
+            "capability": "paseo:read"
+          }
+        ],
+        "expected_delegable": false
+      },
+      {
+        "name": "explicit_six_equivalent_to_omitted",
+        "link_grants": [
+          {
+            "capability": "team.message"
+          },
+          {
+            "capability": "shell"
+          },
+          {
+            "capability": "web.search"
+          },
+          {
+            "capability": "web.fetch"
+          },
+          {
+            "capability": "files.read"
+          },
+          {
+            "capability": "files.write"
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "team.message"
+          },
+          {
+            "capability": "shell"
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "explicit_six_plus_terminate_delegates_terminate",
+        "link_grants": [
+          {
+            "capability": "team.message"
+          },
+          {
+            "capability": "shell"
+          },
+          {
+            "capability": "web.search"
+          },
+          {
+            "capability": "web.fetch"
+          },
+          {
+            "capability": "files.read"
+          },
+          {
+            "capability": "files.write"
+          },
+          {
+            "capability": "swarm.terminate"
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "swarm.terminate"
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "explicit_six_still_no_extension",
+        "link_grants": [
+          {
+            "capability": "team.message"
+          },
+          {
+            "capability": "shell"
+          },
+          {
+            "capability": "web.search"
+          },
+          {
+            "capability": "web.fetch"
+          },
+          {
+            "capability": "files.read"
+          },
+          {
+            "capability": "files.write"
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "paseo:read"
+          }
+        ],
+        "expected_delegable": false
+      },
+      {
+        "name": "empty_link_delegates_nothing",
+        "link_grants": [],
+        "requested_grants": [
+          {
+            "capability": "team.message"
+          }
+        ],
+        "expected_delegable": false
+      },
+      {
+        "name": "scoped_link_allows_equal_scope",
+        "link_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "scoped_link_rejects_wider_scope",
+        "link_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob",
+              "carol"
+            ]
+          }
+        ],
+        "expected_delegable": false
+      },
+      {
+        "name": "scoped_link_rejects_unscoped",
+        "link_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "team.message"
+          }
+        ],
+        "expected_delegable": false
+      },
+      {
+        "name": "unscoped_link_allows_scoped",
+        "link_grants": [
+          {
+            "capability": "team.message"
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "team.message",
+            "scope": [
+              "bob"
+            ]
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "extension_scoped_link_allows_subset",
+        "link_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models",
+              "list_providers"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models"
+            ]
+          }
+        ],
+        "expected_delegable": true
+      },
+      {
+        "name": "extension_scoped_link_rejects_other",
+        "link_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "list_models",
+              "list_providers"
+            ]
+          }
+        ],
+        "requested_grants": [
+          {
+            "capability": "paseo:read",
+            "scope": [
+              "other_tool"
+            ]
+          }
+        ],
+        "expected_delegable": false
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}
