@@ -45,6 +45,9 @@ use swarm_kernel_core::operator::{
     Acceptance, Attempts, Auth, Booking, Grant, GrantId, GrantKind, GrantWithdrawal, OperatorStore,
     PassphraseRecord, Secret, SeenSession, StoredHash, Verified,
 };
+use swarm_kernel_core::shown::{
+    CredentialPage, EventPage, ShownCredential, ShownEvent, ShownStore, cut,
+};
 use swarm_kernel_core::traits::{
     Actor, Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, BoundSession,
     ControlStore, DeliveryRecord, ExposeWrite, FaultInjector, LedgerStore, MessageStore, NoFaults,
@@ -207,6 +210,12 @@ pub struct Tables {
     attachments: BTreeMap<(SwarmId, DriverId), AttachmentRecord>,
     /// Session credentials with their token hashes (SPEC §15.3, store v17).
     credentials: BTreeMap<CredentialId, (Credential, [u8; 32])>,
+    /// Every credential in the order in which it was stored, also those that are gone.
+    credential_order: Vec<CredentialId>,
+    /// The fields that a fixture damaged, by the number of the event.
+    damaged_events: BTreeMap<i64, BTreeSet<String>>,
+    /// As `damaged_events`, for credentials.
+    damaged_credentials: BTreeMap<CredentialId, BTreeSet<String>>,
     /// The number of the last rotation that suspended a session (store v22).
     suspension: u64,
 }
@@ -610,6 +619,117 @@ impl swarm_kernel_core::traits::DamageStore for MemoryStore {
     }
 
     fn put_damage(&self, _: std::collections::BTreeSet<swarm_kernel_core::traits::Damage>) {}
+}
+
+impl ShownStore for MemoryStore {
+    fn event_page(&self, which: &EventPage) -> Result<Vec<ShownEvent>, StoreError> {
+        let t = self.read()?;
+        let mut rows: Vec<(i64, &AuditRow)> = (1i64..).zip(&t.audit).collect();
+        rows.reverse();
+        let limit = which.detail.unwrap_or(usize::MAX);
+        let bad = |n: i64, field: &str| t.damaged_events.get(&n).is_some_and(|d| d.contains(field));
+        Ok(rows
+            .into_iter()
+            .filter(|(n, r)| {
+                which.before.is_none_or(|before| *n < before)
+                    && which
+                        .swarm
+                        .is_none_or(|s| r.swarm == Some(s) && !bad(*n, "swarm_id"))
+            })
+            .take(which.limit)
+            .map(|(number, r)| {
+                let bad = |field| bad(number, field);
+                ShownEvent {
+                    number,
+                    at: (!bad("at_ms")).then_some(r.at),
+                    swarm: r.swarm.filter(|_| !bad("swarm_id")),
+                    delivery: r.delivery.filter(|_| !bad("delivery_id")),
+                    kind: (!bad("kind")).then(|| r.event.kind.to_owned()),
+                    actor: (!bad("actor")).then_some(r.actor),
+                    detail: cut(r.event.detail.as_bytes(), limit)
+                        .map(str::to_owned)
+                        .filter(|_| !bad("detail")),
+                    detail_truncated: r.event.detail.len() > limit && !bad("detail"),
+                    damaged: [
+                        "at_ms",
+                        "swarm_id",
+                        "kind",
+                        "actor",
+                        "detail",
+                        "delivery_id",
+                    ]
+                    .into_iter()
+                    .filter(|f| bad(f))
+                    .collect(),
+                }
+            })
+            .collect())
+    }
+
+    fn credential_page(
+        &self,
+        which: &CredentialPage,
+    ) -> Result<Vec<(i64, ShownCredential)>, StoreError> {
+        let t = self.read()?;
+        let rows = (1i64..).zip(&t.credential_order);
+        Ok(rows
+            .filter(|(n, _)| which.after.is_none_or(|after| *n > after))
+            .filter_map(|(n, id)| Some((n, &t.credentials.get(id)?.0)))
+            .filter(|(_, c)| c.swarm == which.swarm)
+            .map(|(n, c)| {
+                let fields = t.damaged_credentials.get(&c.credential_id);
+                let bad = |field: &str| fields.is_some_and(|d| d.contains(field));
+                let shown = ShownCredential {
+                    credential_id: (!bad("credential_id")).then_some(c.credential_id),
+                    swarm: (!bad("swarm_id")).then_some(c.swarm),
+                    member: (!bad("member_id")).then(|| c.member.clone()),
+                    session: (!bad("session_id")).then_some(c.session),
+                    epoch: (!bad("epoch")).then_some(c.epoch),
+                    ceiling: c.ceiling.clone().filter(|_| !bad("ceiling")),
+                    issued_by: (!bad("issued_by")).then_some(c.issued_by),
+                    issuer_unknown: !bad("issued_by") && !t.principals.contains_key(&c.issued_by),
+                    issued_at: (!bad("issued_at_ms")).then_some(c.issued_at),
+                    expires_at: (!bad("expires_at_ms")).then_some(c.expires_at),
+                    state: (!bad("state")).then_some(c.state),
+                    damaged: [
+                        "credential_id",
+                        "swarm_id",
+                        "member_id",
+                        "session_id",
+                        "epoch",
+                        "ceiling",
+                        "issued_by",
+                        "issued_at_ms",
+                        "expires_at_ms",
+                        "state",
+                        "token_hash",
+                    ]
+                    .into_iter()
+                    .filter(|f| bad(f))
+                    .collect(),
+                };
+                (n, shown)
+            })
+            .filter(|(_, c)| c.swarm.is_some())
+            // What is stored as anything but live is in the list of all only.
+            .filter(|(_, c)| which.all || c.state.is_some() && !c.is_over(which.now))
+            .take(which.limit)
+            .collect())
+    }
+
+    fn another_operator_has(
+        &self,
+        swarm: &SwarmId,
+        operator: PrincipalRef,
+    ) -> Result<bool, StoreError> {
+        let t = self.read()?;
+        Ok(t.grants.iter().any(|(who, s)| {
+            matches!(who, PrincipalRef::Operator(_))
+                && s == swarm
+                && *who != operator
+                && t.principals.get(who).is_some_and(|p| !p.revoked)
+        }))
+    }
 }
 
 impl LedgerStore for MemoryStore {
@@ -2813,6 +2933,42 @@ impl MemoryStore {
         });
     }
 
+    /// Appends an audit event exactly as given (test-only).
+    pub fn seed_event(&mut self, e: crate::backend::SeededEvent) {
+        // The kind of an event is a word of the program, and a test makes only a few.
+        let kind: &'static str = Box::leak(e.kind.into_boxed_str());
+        self.t.audit.push(AuditRow {
+            at: e.at,
+            swarm: e.swarm,
+            delivery: e.delivery,
+            event: AuditEvent {
+                kind,
+                detail: e.detail,
+            },
+            actor: e.actor,
+        });
+    }
+
+    /// Damages `field` of the newest event of `kind` (test-only).
+    pub fn damage_event(&mut self, kind: &str, field: &str) -> Result<(), String> {
+        let mut rows = (1i64..).zip(&self.t.audit);
+        let found = rows.by_ref().filter(|(_, r)| r.event.kind == kind).last();
+        let (n, _) = found.ok_or(format!("0 events of {kind}"))?;
+        let fields = self.t.damaged_events.entry(n).or_default();
+        fields.insert(field.to_owned());
+        Ok(())
+    }
+
+    /// Damages `field` of a credential (test-only).
+    pub fn damage_credential(&mut self, id: &CredentialId, field: &str) -> Result<(), String> {
+        if !self.t.credentials.contains_key(id) {
+            return Err(format!("0 credentials {id}"));
+        }
+        let fields = self.t.damaged_credentials.entry(*id).or_default();
+        fields.insert(field.to_owned());
+        Ok(())
+    }
+
     /// Inserts a grant exactly as given (test-only, as the SQLite fixture).
     pub fn seed_grant(&mut self, g: &Grant) -> Result<(), StoreError> {
         self.t.operator_grants.insert(g.grant_id, g.clone());
@@ -3400,6 +3556,7 @@ fn issue_credential_in(t: &mut Tables, new: &NewCredential, now: WallMs) -> Resu
     }
     t.credentials
         .insert(c.credential_id, (c.clone(), new.token_hash));
+    t.credential_order.push(c.credential_id);
     credential_audit(t, c.issued_at, c.swarm, new.audit.clone());
     if let Some(op) = &new.operation {
         record_operation(t, op.clone())?;

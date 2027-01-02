@@ -391,6 +391,10 @@ impl<S: Store> Service<S> {
                 return Err(KernelError::Forbidden);
             }
         }
+        // Any authority, and a marked Swarm too. The method checks the scope itself.
+        if crate::damage::is_diagnostic(params) {
+            return Ok(());
+        }
         let swarm = match params.named() {
             Named::Swarm(s) => s,
             Named::Window(w) => match self.swarm_of_window(&w)? {

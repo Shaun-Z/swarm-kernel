@@ -21,7 +21,7 @@ use crate::lifecycle;
 use crate::strict::{self, StrictError};
 use crate::text::{ErrorMessage, present};
 use crate::wire::{self, Limits};
-use crate::{approval, authority};
+use crate::{approval, audit, authority};
 
 pub type Object = Map<String, Value>;
 
@@ -60,6 +60,8 @@ pub enum Method {
     IntentResolve,
     IntentList,
     ApprovalList,
+    AuditList,
+    CredentialList,
     MemberReset,
     MemberRelease,
     CapabilityCheck,
@@ -76,7 +78,7 @@ pub enum Method {
 }
 
 impl Method {
-    const CORE: [Method; 42] = [
+    const CORE: [Method; 44] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -106,6 +108,8 @@ impl Method {
         Method::IntentResolve,
         Method::IntentList,
         Method::ApprovalList,
+        Method::AuditList,
+        Method::CredentialList,
         Method::MemberReset,
         Method::MemberRelease,
         Method::CapabilityCheck,
@@ -122,8 +126,8 @@ impl Method {
     ];
 
     /// Every method, those of the extension last.
-    pub const ALL: [Method; 60] = {
-        let mut all = [Method::Hello; 60];
+    pub const ALL: [Method; 62] = {
+        let mut all = [Method::Hello; 62];
         let (core, mut slots) = all.split_at_mut(Self::CORE.len());
         core.copy_from_slice(&Self::CORE);
         let mut left: &[ExtMethod] = &ExtMethod::ALL;
@@ -166,6 +170,8 @@ impl Method {
             Method::IntentResolve => "intent.resolve",
             Method::IntentList => "intent.list",
             Method::ApprovalList => "approval.list",
+            Method::AuditList => "audit.list",
+            Method::CredentialList => "credential.list",
             Method::MemberReset => "member.reset",
             Method::MemberRelease => "member.release",
             Method::DriverDetach => "driver.detach",
@@ -256,6 +262,8 @@ impl Method {
             | Method::MemberReject
             | Method::IntentResolve
             | Method::ApprovalList
+            | Method::AuditList
+            | Method::CredentialList
             | Method::MemberReset => role == ClientRole::Operator,
             // SPEC §14.11, `authority.json` `x-methods`.
             Method::SwarmStatus => matches!(role, ClientRole::Operator | ClientRole::Driver),
@@ -303,6 +311,8 @@ impl Method {
             | Method::IntentResolve
             | Method::IntentList
             | Method::ApprovalList
+            | Method::AuditList
+            | Method::CredentialList
             | Method::MemberReset
             | Method::MemberRelease
             | Method::CapabilityCheck
@@ -470,12 +480,16 @@ impl ErrorWire {
 
     /// `unsupported_version` and `busy` have `data` with their shapes. `forbidden`,
     /// `conflict` and `invalid_params` may carry `{"reason"}` from their closed enum, and
-    /// `spawn_refused` its reasons (`error.json#/$defs/error_v0_3`). No other code has any.
+    /// `spawn_refused` its reasons (`error.json#/$defs/error_v0_3`). `protocol_error` may
+    /// carry the one reason `unknown_method`. No other code has any.
     pub fn data_valid(&self) -> bool {
         let data = self.data.as_ref();
         let reasoned = matches!(
             self.code.0,
-            ErrorCode::Forbidden | ErrorCode::Conflict | ErrorCode::InvalidParams
+            ErrorCode::Forbidden
+                | ErrorCode::Conflict
+                | ErrorCode::InvalidParams
+                | ErrorCode::ProtocolError
         );
         if reasoned {
             return data.is_none_or(|d| {
@@ -649,12 +663,12 @@ fn classify(map: &mut Object) -> Result<Envelope, KernelError> {
     match keys.as_slice() {
         ["id", "method", "params"] => {
             let id = request_id(map.get("id"))?;
-            let method = map
-                .get("method")
-                .and_then(Value::as_str)
-                .and_then(Method::parse)
-                .ok_or(protocol("unknown method"))?;
+            let name = (map.get("method").and_then(Value::as_str))
+                .ok_or(protocol("method must be a string"))?;
+            let method = Method::parse(name);
             let params = object(map.remove("params"), "params must be an object")?;
+            // Only what is a request otherwise says that its method is unknown.
+            let method = method.ok_or(KernelError::Refused(Reason::UnknownMethod))?;
             Ok(Envelope::Request { id, method, params })
         }
         ["id", "result"] => {
@@ -785,6 +799,8 @@ pub enum Params {
     IntentResolve(lifecycle::IntentResolveParams),
     IntentList(lifecycle::IntentListParams),
     ApprovalList(approval::ApprovalListParams),
+    AuditList(audit::AuditListParams),
+    CredentialList(credential::CredentialListParams),
     MemberReset(lifecycle::MemberResetParams),
     MemberRelease(availability::MemberReleaseParams),
     DriverDetach(authority::DriverDetachParams),
@@ -849,6 +865,8 @@ impl Params {
             Params::DriverIntents(p) => Named::Swarm(p.swarm_id.0),
             Params::IntentList(p) => Named::Swarm(p.swarm_id.0),
             Params::ApprovalList(p) => Named::Swarm(p.swarm_id.0),
+            Params::AuditList(p) => Named::Swarm(p.swarm_id.0),
+            Params::CredentialList(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberReset(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberRelease(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverDetach(p) => Named::Swarm(p.swarm_id.0),
@@ -946,6 +964,8 @@ pub fn parse_params_or(
         Method::IntentResolve => Params::IntentResolve(typed_or(params, unknown)?),
         Method::IntentList => Params::IntentList(checked_or(params, unknown)?),
         Method::ApprovalList => Params::ApprovalList(checked_or(params, unknown)?),
+        Method::AuditList => Params::AuditList(checked_or(params, unknown)?),
+        Method::CredentialList => Params::CredentialList(checked_or(params, unknown)?),
         Method::MemberReset => Params::MemberReset(typed_or(params, unknown)?),
         Method::MemberRelease => Params::MemberRelease(typed_or(params, unknown)?),
         Method::DriverDetach => Params::DriverDetach(typed_or(params, unknown)?),

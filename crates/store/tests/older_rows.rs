@@ -1007,6 +1007,14 @@ mod tests {
         w.put_back(&old, "credentials");
         let mut w = only(w, "the stored credential ");
         assert!(w.h.service.store().credential_by_token(&token).is_err());
+        // Its row says that it is live, and both lists say that no login works with it.
+        let op = w.h.caller("operator").unwrap();
+        let r =
+            w.h.call(&op, "credential.list", &json!({"swarm_id": SWARM}));
+        let list = r.ok().unwrap_or_else(|| panic!("{r:?}"))["credentials"].clone();
+        assert_eq!(list[0]["credential_id"], credential.as_str());
+        assert_eq!(list[0]["state"], "live");
+        assert_eq!(list[0]["usable"], false);
         revoke(&mut w);
         assert_eq!(w.start(), (vec![], vec![]));
     }

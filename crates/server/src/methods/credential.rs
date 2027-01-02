@@ -54,7 +54,7 @@ fn ceiling_text(ceiling: Option<&[GrantWire]>) -> Result<String, KernelError> {
 }
 
 /// The entries as grants (SPEC §15.7).
-fn ceiling_grants(entries: &[GrantWire]) -> Result<Vec<Grant>, KernelError> {
+pub(super) fn ceiling_grants(entries: &[GrantWire]) -> Result<Vec<Grant>, KernelError> {
     entries
         .iter()
         .map(grant_to_core)
@@ -686,11 +686,30 @@ impl<S: Store> Service<S> {
             .is_some_and(|m| m.owns_epoch(c.epoch.get())))
     }
 
-    /// Whether a kernel would take credential `id` of `swarm` now, as far as the ledger says
-    /// (`credential list`, SPEC §12.3): it is live by the rule of every request, and the Swarm
-    /// is served. What cannot be read is not usable. Call [`Self::mark_damaged`] first.
+    /// As [`Self::credential_works`], and `false` too when the ledger cannot be read.
     pub fn credential_usable(&self, swarm: &SwarmId, id: &CredentialId) -> bool {
-        !self.is_damaged(swarm) && matches!(self.session_live(id, None), Ok(true))
+        matches!(self.credential_works(swarm, id), Ok(true))
+    }
+
+    /// Whether a login with credential `id` of `swarm` and the first request after it would
+    /// succeed now, as far as the ledger says (SPEC §12.3): it is live by the rule of every
+    /// request, the log does not say that it ended, and the Swarm is served. What is damaged is
+    /// not usable. Call [`Self::mark_damaged`] first.
+    ///
+    /// # Errors
+    /// When the ledger cannot be read, which says nothing about the credential.
+    pub(crate) fn credential_works(
+        &self,
+        swarm: &SwarmId,
+        id: &CredentialId,
+    ) -> Result<bool, KernelError> {
+        if self.is_damaged(swarm) || self.store.ended_in_log(id) {
+            return Ok(false);
+        }
+        match self.session_live(id, None) {
+            Err(KernelError::CorruptStore(_)) => Ok(false),
+            works => works,
+        }
     }
 
     fn expired_event(&self, c: &Credential) -> AuditEvent {

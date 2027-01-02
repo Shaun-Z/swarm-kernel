@@ -1,4 +1,4 @@
-//! `principal rotate --leaked` and `credential list` in the store (SPEC §12.2 "A leaked
+//! `principal rotate --leaked` and `credential show` in the store (SPEC §12.2 "A leaked
 //! token", §12.3): which credentials end and which do not, that it is all or nothing, what a
 //! call that has begun may still do, and that no damage hides a row or shows what it holds.
 //! Without Paseo.

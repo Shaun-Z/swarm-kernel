@@ -8,6 +8,8 @@
 //! `message.list` layout (base64url): 8-byte tag ‖ 16-byte origin node ‖ 8-byte seq
 //! of the last message returned. A forged position only moves the page start;
 //! visibility is re-checked for every message, so a cursor never grants access.
+//!
+//! `audit.list` and `credential.list` have sealed cursors instead ([`seal`]).
 
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::error::KernelError;
@@ -16,6 +18,7 @@ use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::authority::SwarmListParams;
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::inbox::MessageInboxParams;
+use swarm_kernel_proto::sealed::Key;
 use swarm_kernel_proto::text::Cursor;
 use swarm_kernel_proto::wire::MessageListParams;
 
@@ -28,16 +31,25 @@ fn bound_tag<T: serde::Serialize>(
     principal: &PrincipalRef,
     params: &T,
 ) -> Result<[u8; 8], KernelError> {
+    let digest = full_tag(label, principal, params)?;
+    let mut out = [0u8; 8];
+    out.copy_from_slice(digest.get(..8).ok_or(KernelError::Internal)?);
+    Ok(out)
+}
+
+/// The same hash, not cut.
+pub(crate) fn full_tag<T: serde::Serialize>(
+    label: &[u8],
+    principal: &PrincipalRef,
+    params: &T,
+) -> Result<[u8; 32], KernelError> {
     let bytes = serde_json::to_vec(params).map_err(|_| KernelError::Internal)?;
     let mut hash = Sha256::new();
     hash.update(label);
     hash.update(principal.to_string().as_bytes());
     hash.update([0u8]);
     hash.update(&bytes);
-    let digest: [u8; 32] = hash.finalize().into();
-    let mut out = [0u8; 8];
-    out.copy_from_slice(digest.get(..8).ok_or(KernelError::Internal)?);
-    Ok(out)
+    Ok(hash.finalize().into())
 }
 
 /// The tag binding a `message.list` cursor to its principal and params (all but
@@ -190,4 +202,20 @@ pub fn decode_position(cursor: &Cursor, tag: [u8; 8]) -> Result<Vec<u8>, KernelE
         return Err(invalid());
     }
     Ok(bytes.get(8..).ok_or_else(invalid)?.to_vec())
+}
+
+// ---------------------------------------------------------------- sealed numbers
+
+/// A cursor that hides `number`, the place of a row among those of every Swarm
+/// ([`swarm_kernel_proto::sealed`]). It ends with the process, because `key` does.
+pub(crate) fn seal(key: &Key, tag: &[u8; 32], number: i64) -> Result<Cursor, KernelError> {
+    let sealed = key.seal(tag, number).ok_or(KernelError::Internal)?;
+    Cursor::try_from(b64::encode(&sealed)).map_err(|_| KernelError::Internal)
+}
+
+/// The number in a cursor that [`seal`] made for this `tag`; `invalid_params` otherwise.
+pub(crate) fn unseal(key: &Key, tag: &[u8; 32], cursor: &Cursor) -> Result<i64, KernelError> {
+    let text: String = cursor.clone().into();
+    let sealed = b64::decode(&text).map_err(|_| invalid())?;
+    key.open(tag, &sealed).ok_or_else(invalid)
 }

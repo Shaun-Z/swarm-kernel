@@ -153,10 +153,13 @@ pub enum Reason {
     /// 0.4 (SPEC §15.3 check 10): the session or the Swarm holds its live credential
     /// limit. The one reason under `busy`, without `retry_after_ms`.
     CredentialLimit,
+    /// The kernel has no method of that name (SPEC §6). The one reason under
+    /// `protocol_error`, before and after the login.
+    UnknownMethod,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 52] = [
+    pub const ALL: [Reason; 53] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -209,6 +212,7 @@ impl Reason {
         Reason::OpenDeliveries,
         Reason::CeilingExceeds,
         Reason::CredentialLimit,
+        Reason::UnknownMethod,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -265,6 +269,7 @@ impl Reason {
             Reason::OpenDeliveries => "open_deliveries",
             Reason::CeilingExceeds => "ceiling_exceeds",
             Reason::CredentialLimit => "credential_limit",
+            Reason::UnknownMethod => "unknown_method",
         }
     }
 
@@ -286,6 +291,7 @@ impl Reason {
             | Reason::BindingKindUndeclared
             | Reason::CeilingExceeds => ErrorCode::Forbidden,
             Reason::CredentialLimit => ErrorCode::Busy,
+            Reason::UnknownMethod => ErrorCode::ProtocolError,
             Reason::SelfTarget
             | Reason::GeneratedMemberInPolicy
             | Reason::PlanIncomplete
@@ -335,7 +341,8 @@ pub enum KernelError {
     #[error("internal error")]
     Unread,
     /// A refusal under a rule of SPEC §14 or §15 with its closed reason (SPEC §14.13):
-    /// `forbidden`, `conflict` or `invalid_params` by [`Reason::code`].
+    /// `forbidden`, `conflict` or `invalid_params` by [`Reason::code`], and
+    /// `protocol_error` for [`Reason::UnknownMethod`].
     #[error("{}", refusal_message(*.0))]
     Refused(Reason),
     /// `member.spawn` outside `spawn_policy` (SPEC §14.6): `forbidden` /
@@ -373,6 +380,7 @@ fn refusal_message(reason: Reason) -> String {
     match reason.code() {
         ErrorCode::Forbidden => "the operation is not permitted".to_owned(),
         ErrorCode::InvalidParams => format!("invalid parameters: {reason}"),
+        ErrorCode::ProtocolError => "unknown method".to_owned(),
         _ => format!("conflict: {reason}"),
     }
 }
@@ -467,8 +475,10 @@ mod tests {
     fn reasons_round_trip_and_map_to_their_code() {
         for r in Reason::ALL {
             assert_eq!(Reason::parse(r.as_str()), Some(r));
-            // `credential_limit` is the one reason under `busy` (SPEC §15.11).
+            // `credential_limit` is the one reason under `busy` (SPEC §15.11), and
+            // `unknown_method` the one under `protocol_error` (SPEC §6).
             let expected = match r {
+                Reason::UnknownMethod => r.code() == ErrorCode::ProtocolError,
                 Reason::CredentialLimit => r.code() == ErrorCode::Busy,
                 _ => matches!(
                     r.code(),

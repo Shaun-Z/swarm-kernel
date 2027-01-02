@@ -217,7 +217,8 @@ mod tests {
                         "concurrency": {"pools": {}, "expiry_minutes": 30}}}),
                 "swarm.list" => json!({}),
                 "swarm.status" | "lineage.get" | "member.proposals" | "intent.list"
-                | "approval.list" | "policy.get" | "driver.intents" => json!({"swarm_id": sw}),
+                | "approval.list" | "audit.list" | "credential.list" | "policy.get"
+                | "driver.intents" => json!({"swarm_id": sw}),
                 "policy.commit" => json!({"swarm_id": sw, "operation_id": op,
                     "expected_revision": 1, "digest": digest,
                     "policy": {"format": 2, "roles": [{"role_id": "boss"}],

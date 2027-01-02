@@ -365,13 +365,19 @@ tests/visibility.rs twins
         run(
             json!({"fixture": f, "steps": [
                 step("list", "operator", "intent.list", of.clone()),
+                step("attach", "driver", "driver.attach", json!({"swarm_id": SWARM,
+                    "worker_generation": 1, "binding_kinds": ["paseo"], "operation_id": "attach"})),
+                step("issue", "driver", "session.credential.issue", json!({"swarm_id": SWARM,
+                    "session": {"session_id": S_BOB, "epoch": 1}})),
                 step("b", "operator", "paseo.swarm.mode.begin", b),
                 {"name": "deadline", "tick": true, "advance_ms": 60_001},
                 step("c", "operator", "paseo.swarm.mode.commit", json!({"operation_id": "commit",
                     "use_results": {"transition_id": "b.transition_id"}})),
                 get("header"), get("lineage"), get("intents"), get("deliveries"),
+                step("left", "operator", "credential.list", json!({"swarm_id": SWARM, "all": true})),
             ]}),
             json!({"step_expectations": [
+                {"name": "left", "result_fields": {"credentials.0.cause": "authority_left"}},
                 {"name": "lineage", "result_has": ["lineage.6"]},
             ]}),
         );

@@ -5,7 +5,8 @@
 //!
 //! What only removes power stays allowed in a marked Swarm: `session.credential.revoke`,
 //! `session.end`, `member.terminate` with the scopes `stop_all` and `remove`, the expiry
-//! of credentials and the closing of their connections.
+//! of credentials and the closing of their connections. So do the two reads that show what
+//! happened ([`is_diagnostic`]), which never mark a Swarm themselves.
 //!
 //! This is the one place in `server` that answers `corrupt_store`: whoever meets a
 //! stored value it cannot use says here whose it is ([`Service::damaged`],
@@ -61,6 +62,11 @@ pub(crate) fn only_removes_power(params: &Params) -> bool {
         }
         _ => false,
     }
+}
+
+/// A read that is served in a marked Swarm too: an operator looks there for what happened.
+pub(crate) const fn is_diagnostic(params: &Params) -> bool {
+    matches!(params, Params::AuditList(_) | Params::CredentialList(_))
 }
 
 impl Damaged {
@@ -176,6 +182,26 @@ impl<S: Store> Service<S> {
             Err(KernelError::CorruptStore(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Runs `read` for a caller that has `swarm`, marked or not ([`is_diagnostic`]), and forgets
+    /// the damage that it meets: no mark and no line in the log. Its answer names the damage.
+    /// What was met before the read is settled first and keeps its effect.
+    pub(crate) fn diagnostic<T>(
+        &mut self,
+        caller: &Caller,
+        swarm: &SwarmId,
+        read: impl FnOnce(&Self) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        self.contain_damage();
+        let out = (self.store).as_one_read(|| {
+            self.in_scope_to_look(caller, swarm)?;
+            read(self)
+        });
+        self.store.take_damage();
+        self.store.take_details();
+        self.damaged.met.borrow_mut().clear();
+        out
     }
 
     /// Marks the Swarms whose damaged rows were met since the last call, with one log

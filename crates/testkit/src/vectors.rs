@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits};
-use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
+use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId};
 use swarm_kernel_core::traits::{MonoMs, RandomError, RandomSource, WallMs};
 use swarm_kernel_core::{ErrorCode, KernelError};
 use swarm_kernel_proto::b64;
@@ -33,6 +33,7 @@ use swarm_kernel_proto::preauth::{KernelHello, Login, PreAuth, PreAuthStep, Toke
 use swarm_kernel_proto::wire::{
     DeliveryResolveParams, DriverReconcileParams, DriverReportParams, Outcome, ResolveAction,
 };
+use swarm_kernel_server::conn::{Connection, Step};
 
 use crate::sim::{Caller, DeliverySim, ReportOutcome, SimError, SimOp, reachable};
 
@@ -143,12 +144,13 @@ pub const CASE_EXPECTATIONS: [&str; 10] = [
 ];
 
 /// Everything else that a case can have.
-const CASE_MEMBERS: [&str; 50] = [
+const CASE_MEMBERS: [&str; 51] = [
     "allowed_pools",
     "ancestor_active",
     "auth_frame",
     "auth_result",
     "authenticated_connections",
+    "before_login",
     "caller",
     "caller_role",
     "capability",
@@ -995,6 +997,40 @@ fn handshake_case(
 // ---------------------------------------------------------------------------------
 // errors/ (envelope-level vectors only)
 
+/// What a kernel writes for the envelope error `err` of `request`, on a connection that is
+/// logged in, or with `before_login` on a new one: its `data` and that the connection closes.
+fn in_frames(case: &Value, request: &Value, err: &envelope::DecodeError, local: &Expect) -> R {
+    let before_login = case.get("before_login").and_then(Value::as_bool) == Some(true);
+    let ctx = handshake_ctx(&Value::Object(Map::new()))?;
+    let mut conn = if before_login {
+        Connection::new(PreAuth::new(ctx.kernel.clone()).ok_or("kernel config")?)
+    } else {
+        let op = OperatorId::parse("op_0123456789ABCDEFGHJKMNPQRS").map_err(|e| e.to_string())?;
+        Connection::authenticated(swarm_kernel_server::caller::Caller::operator(op, []))
+    };
+    let step = conn.on_payload(request.to_string().as_bytes(), &ctx.nonce, &ctx.tokens);
+    let Step::Respond { reply, close: true } = step else {
+        return Err(format!("not closed: {step:?}"));
+    };
+    let error = match reply.as_deref().map(envelope::decode) {
+        None => None,
+        Some(Ok(Envelope::Error { id, error })) => {
+            check("id", Some(id), err.id)?;
+            Some(error)
+        }
+        Some(other) => return Err(format!("not an error: {other:?}")),
+    };
+    check("written", error.is_some(), err.id.is_some())?;
+    let data = error.and_then(|e| e.data).map(Value::Object);
+    if let Some(want) = local.get("error_data") {
+        check("error_data", data.as_ref(), Some(want))?;
+    }
+    if local.bool("error_data_absent") == Some(true) {
+        check("error_data", data.as_ref(), None)?;
+    }
+    Ok(())
+}
+
 fn run_errors(v: &Vector) -> Option<R> {
     let exp = match Expect::new(&v.expected) {
         Ok(e) => e,
@@ -1032,6 +1068,7 @@ fn run_errors(v: &Vector) -> Option<R> {
                 let err = envelope::decode(request.to_string().as_bytes())
                     .err()
                     .ok_or_else(|| format!("{name}: accepted"))?;
+                in_frames(case, request, &err, &local).map_err(|e| format!("{name}: {e}"))?;
                 let written = err.id.is_some();
                 check(
                     &format!("{name}: response_written"),

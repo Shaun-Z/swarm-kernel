@@ -6,12 +6,12 @@
 use serde::{Deserialize, Serialize};
 use swarm_kernel_core::credential::{TTL_MAX_MS, TTL_MIN_MS};
 use swarm_kernel_core::ids::{
-    CredentialId, IdempotencyKey, MemberId, OperationId, SwarmId, ThreadId,
+    CredentialId, IdempotencyKey, MemberId, OperationId, SessionId, SwarmId, ThreadId,
 };
 
 use crate::authority::{CheckPurpose, CheckedCapability};
 use crate::lifecycle::AsOf;
-use crate::text::{Body, ScopeEntry, Str, Summary, ThreadTitle, Uint53, present};
+use crate::text::{Body, Cursor, ScopeEntry, Str, Summary, ThreadTitle, Uint53, present};
 use crate::wire::{GrantWire, Limits, MessageIdWire, MessageSendParams, SessionRef, Tag};
 
 /// At most this many entries in a ceiling (`credential.json` `ceiling.maxItems`).
@@ -372,4 +372,95 @@ pub struct SessionInfoResult {
     )]
     pub effective: Option<Vec<GrantWire>>,
     pub as_of: AsOf,
+}
+
+/// `credential.list.params`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialListParams {
+    pub swarm_id: Str<SwarmId>,
+    /// Also those that have ended or whose time has passed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cursor: Option<Cursor>,
+}
+
+impl CredentialListParams {
+    pub const DEFAULT_LIMIT: u16 = 50;
+    pub const MAX_LIMIT: u16 = 200;
+    /// The longest ceiling of an entry, in bytes of JSON. A longer one is left out.
+    pub const CEILING: usize = 8_192;
+}
+
+impl Limits for CredentialListParams {
+    fn within_limits(&self) -> bool {
+        self.limit
+            .is_none_or(|n| (1..=Self::MAX_LIMIT).contains(&n))
+    }
+}
+
+/// The result schema is open to later fields.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CredentialListResult {
+    pub as_of_ms: Uint53,
+    pub credentials: Vec<CredentialEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Cursor>,
+}
+
+/// One stored credential, for `credential.list` and the offline `credential show` (SPEC §12.3).
+/// A field that cannot be read is left out and named in `damaged`. Never a token or a hash.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CredentialEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<Str<CredentialId>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<Str<SwarmId>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<Str<MemberId>>,
+    pub session: EntrySession,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_by: Option<String>,
+    /// There, and false, when no stored principal has the ID `issued_by`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer_stored: Option<bool>,
+    /// Absent: the credential follows its member, or the ceiling is damaged or left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ceiling: Option<Vec<GrantWire>>,
+    /// The credential has a ceiling longer than [`CredentialListParams::CEILING`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ceiling_omitted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_at_ms: Option<Uint53>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<Uint53>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<Uint53>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<&'static str>,
+    pub usable: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub damaged: Vec<&'static str>,
+}
+
+/// The session of a [`CredentialEntry`], as far as it can be read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct EntrySession {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Str<SessionId>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<Uint53>,
 }

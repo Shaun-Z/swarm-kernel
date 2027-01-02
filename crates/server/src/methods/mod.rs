@@ -6,6 +6,7 @@ pub(crate) mod authority;
 mod availability;
 pub(crate) mod control;
 mod credential;
+mod diagnostic;
 pub(crate) mod domain;
 pub(crate) mod driver;
 mod inbox;

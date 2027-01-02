@@ -99,6 +99,8 @@ mod tests {
             // A `kernel` Swarm keeps no session over the end of a switch, and a `rebind` keeps
             // the mark, whoever asked for it.
             | Method::ApprovalList
+            | Method::AuditList
+            | Method::CredentialList
             | Method::Extension(_) => Uses::Nothing,
         }
     }

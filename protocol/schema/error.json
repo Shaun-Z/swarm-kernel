@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:swarm-kernel:0.4:error",
   "title": "Swarm Kernel Protocol 0.4 — error object (SPEC §6)",
-  "description": "`message` is human-readable English and carries no secrets, paths or message content. `data` is present only for the codes that define it. `forbidden`, `conflict` and `invalid_params` may carry a reason (SPEC §14.13).",
+  "description": "`message` is human-readable English and carries no secrets, paths or message content. `data` is present only for the codes that define it. `forbidden`, `conflict` and `invalid_params` may carry a reason (SPEC §14.13), and `protocol_error` carries one for a method that the kernel does not know (SPEC §6).",
   "type": "object",
   "properties": {
     "code": {
@@ -128,7 +128,24 @@
       "if": {
         "properties": {
           "code": {
+            "const": "protocol_error"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/protocol_error_data"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "code": {
             "enum": [
+              "protocol_error",
               "unsupported_version",
               "busy",
               "forbidden",
@@ -148,6 +165,19 @@
     }
   ],
   "$defs": {
+    "protocol_error_data": {
+      "description": "Only for a method name that the kernel does not know, before and after the login (SPEC §6).",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "const": "unknown_method"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "additionalProperties": false
+    },
     "forbidden_data": {
       "oneOf": [
         {

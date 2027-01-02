@@ -3222,6 +3222,8 @@ mod tests {
             "lineage.get",
             "intent.list",
             "approval.list",
+            "audit.list",
+            "credential.list",
             "member.proposals",
         ] {
             all.push(("operator", method, of.clone()));
@@ -3953,6 +3955,8 @@ mod tests {
         ];
         // An entry of a damaged Swarm is ignored, and the rest of the call goes on.
         let goes_on = ["driver.reconcile", "driver.occupancy"];
+        // They answer beside all damage and mark nothing (SPEC §15.11 "Two reads that go on").
+        let diagnostic = ["audit.list", "credential.list"];
         let sample = harness();
         let count = by_id(&Ids::of_bad(&sample), BAD).len();
         let cases: Vec<usize> = (0..count).collect();
@@ -3971,6 +3975,12 @@ mod tests {
                 let c = caller_of(&h, who, true);
                 let (raw, notes, _) = answer(&mut h, &c, method, &p);
                 let marked = !h.service.is_served(&BAD.parse().unwrap());
+                if diagnostic.contains(&method) {
+                    if marked || !notes.is_empty() || !raw.contains("as_of_ms") {
+                        return Err(format!("{sql}: {method}: {raw} {notes:?}"));
+                    }
+                    continue;
+                }
                 if marked && notes.len() == 1 && h.service.is_served(&GOOD.parse().unwrap()) {
                     // A session's own damaged credential ends its connection.
                     let refused = raw.contains("corrupt_store") || raw.contains("unauthenticated");
@@ -3979,6 +3989,9 @@ mod tests {
                     }
                 }
                 last = format!("{who} {method} {p}: {raw} {notes:?}");
+            }
+            if last.is_empty() {
+                return Ok(());
             }
             Err(last)
         });
@@ -5032,6 +5045,8 @@ mod tests {
                 "policy.get",
                 "message.list",
                 "approval.list",
+                "audit.list",
+                "credential.list",
                 "paseo.shadow.windows",
                 "paseo.shadow.report",
                 "paseo.shadow.stages",

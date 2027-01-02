@@ -395,3 +395,34 @@ impl Connection {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SPEC §15.15: a client goes by the code. It knows an older kernel by the reason, and a
+    /// kernel without the reason, or with a later one, is refused work all the same.
+    #[test]
+    fn a_closing_answer_closes_with_and_without_a_reason() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../protocol/vectors/errors/unknown-data-ignored.json"
+        );
+        let vector: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let read = |list: &str| -> Vec<Refusal> {
+            let all = vector["input"][list].as_array().unwrap();
+            all.iter().map(|r| Refusal::read(&r["error"])).collect()
+        };
+        let closing = read("closing_responses");
+        assert_eq!(vector["expected"]["closing_code"], "protocol_error");
+        assert!((closing.iter()).all(|r| r.is(ErrorCode::ProtocolError) && r.closes()));
+        let reasons: Vec<Option<&str>> = closing.iter().map(|r| r.reason.as_deref()).collect();
+        assert_eq!(
+            reasons,
+            [Some("unknown_method"), None, Some("a_later_reason")]
+        );
+        let others = read("responses");
+        assert_eq!(others.len(), 3);
+        assert!(others.iter().all(|r| r.code.is_some() && !r.closes()));
+    }
+}

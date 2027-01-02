@@ -4,6 +4,7 @@
 
 pub mod adopt;
 pub mod approval;
+pub mod audit;
 pub mod authority;
 pub mod availability;
 pub mod b64;
@@ -16,6 +17,7 @@ pub mod handshake;
 pub mod inbox;
 pub mod lifecycle;
 pub mod preauth;
+pub mod sealed;
 pub mod strict;
 pub mod text;
 pub mod wire;

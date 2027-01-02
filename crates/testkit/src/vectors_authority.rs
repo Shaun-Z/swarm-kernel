@@ -41,6 +41,9 @@
 //!   Swarm or `swarm_id/member_id`. Defaults: `unknown`, epoch 1, the fixture time,
 //!   otherwise absent. No request digest matches a seeded `report_id`.
 //!
+//! - `audit`: `[{at_ms, swarm_id?, delivery_id?, kind, actor, detail, repeat?}]`: events of the
+//!   audit trail, the oldest first. With `repeat` the detail is that many copies of `detail`.
+//!
 //! `input.steps` run in order; each is one of:
 //!
 //! - a request `{name, method, params, caller | caller_role | session_of, connection?,
@@ -76,6 +79,12 @@
 //! - `{name, policy_tamper: true}`: a fault outside every kernel path rewrites the
 //!   harness Swarm's stored policy with the next revision and the plugin definition
 //!   digest `sha256:ee…ee`.
+//! - `{name, damage: {event: "<kind>" | credential_of: "<step>", field, value}}`: a fault outside
+//!   every kernel path writes `value` over one field of the newest audit event of that kind, or
+//!   of the credential that the step issued. `field` is named as in `audit show` and
+//!   `credential show` (SPEC §12.3); `{"blob": "<text>"}` is a value of bytes.
+//! - `{name, damage: {scope_of: "<operator label>", swarm_id}}`: such a fault gives the operator
+//!   the Swarm, also when another live operator has it (SPEC §12.2).
 //! - `{name, forget_message_numbers: true}`: the open switch of the harness Swarm and
 //!   its hand-back records are damaged: no
 //!   `last_native_seq` in the begin params, no `last_origin_seq` in the headers, each
@@ -159,7 +168,7 @@ use swarm_kernel_core::ext_paseo::switch::{
 use swarm_kernel_core::ids::{
     CredentialId, DriverId, HandbackId, OperationId, SwarmId, TransitionId,
 };
-use swarm_kernel_core::traits::{AuthorityStore, PrincipalRef, WallMs};
+use swarm_kernel_core::traits::{Actor, AuthorityStore, PrincipalRef, WallMs};
 use swarm_kernel_proto::authority::AuthorityRecordWire;
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
 use swarm_kernel_proto::ext_paseo::handback::DOWNGRADE_METHOD;
@@ -173,7 +182,7 @@ use swarm_kernel_server::{Caller, OfflineCheck, OfflineRequest};
 use swarm_kernel_store::points::INTEGRITY;
 
 use crate::audit_kinds::AUDIT_KINDS;
-use crate::backend::FixtureStore;
+use crate::backend::{FixtureStore, SeededEvent};
 use crate::fakes::SeededRandom;
 use crate::harness::{Harness, NoTokens, Response, merge, parse};
 use crate::vectors::{Expect, R, Vector, check, only};
@@ -214,6 +223,19 @@ fn uint(v: &Value, key: &str) -> Result<u64, String> {
     v.get(key)
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("missing integer `{key}`"))
+}
+
+fn opt_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn principal(id: &str) -> Result<PrincipalRef, String> {
+    Ok(match id.split('_').next() {
+        Some("op") => PrincipalRef::Operator(parse(id)?),
+        Some("drv") => PrincipalRef::Driver(parse(id)?),
+        Some("obs") => PrincipalRef::Observer(parse(id)?),
+        _ => PrincipalRef::Session(parse(id)?),
+    })
 }
 
 fn opt_uint(v: &Value, key: &str, default: u64) -> u64 {
@@ -374,7 +396,24 @@ fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             .seed_transition(&swarm, transition(t)?)?;
     }
     crate::vectors_lifecycle::seed(h, fixture)?;
-    crate::vectors_availability::seed(h, fixture)
+    crate::vectors_availability::seed(h, fixture)?;
+    let events = fixture.get("audit").and_then(Value::as_array);
+    for e in events.into_iter().flatten() {
+        let times = usize::try_from(opt_uint(e, "repeat", 1)).map_err(|_| "repeat")?;
+        h.service.store_mut().seed_event(SeededEvent {
+            at: WallMs(e.get("at_ms").and_then(Value::as_u64).ok_or("at_ms")?),
+            swarm: opt_str(e, "swarm_id").map(parse).transpose()?,
+            delivery: opt_str(e, "delivery_id").map(parse).transpose()?,
+            kind: text(e, "kind")?.to_owned(),
+            actor: match text(e, "actor")? {
+                "kernel" => Actor::Kernel,
+                "local:cli" => Actor::LocalCli,
+                id => Actor::Principal(principal(id)?),
+            },
+            detail: text(e, "detail")?.repeat(times),
+        })?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- connections
@@ -1155,6 +1194,7 @@ fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
 fn silent_step<S: FixtureStore>(
     mut runner: Runner<S>,
     step: &Value,
+    results: &BTreeMap<String, Map<String, Value>>,
 ) -> Result<(Runner<S>, bool), String> {
     let name = text(step, "name")?;
     if let Some(conn) = step.get("close").and_then(Value::as_str) {
@@ -1180,6 +1220,29 @@ fn silent_step<S: FixtureStore>(
         store
             .seed_policy(p)
             .map_err(|e| format!("{name}: policy_tamper: {e}"))?;
+        return Ok((runner, true));
+    }
+    if let Some(spec) = step.get("damage") {
+        if let Some(label) = spec.get("scope_of").and_then(Value::as_str) {
+            let who = runner.h.caller(label)?.principal;
+            let swarm = parse(text(spec, "swarm_id")?)?;
+            let store = runner.h.service.store_mut();
+            store.seed_scope(who, swarm)?;
+            return Ok((runner, true));
+        }
+        let (field, value) = (text(spec, "field")?, spec.get("value").ok_or("value")?);
+        let store = runner.h.service.store_mut();
+        match spec.get("event").and_then(Value::as_str) {
+            Some(kind) => store.damage_event(kind, field, value),
+            None => {
+                let from = text(spec, "credential_of")?;
+                let id = (results.get(from).and_then(|r| r.get("credential_id")))
+                    .and_then(Value::as_str)
+                    .ok_or(format!("{name}: {from} issued no credential"))?;
+                store.damage_credential(&parse(id)?, field, value)
+            }
+        }
+        .map_err(|e| format!("{name}: damage: {e}"))?;
         return Ok((runner, true));
     }
     if step.get("forget_message_numbers").and_then(Value::as_bool) == Some(true) {
@@ -1261,6 +1324,35 @@ fn silent_step<S: FixtureStore>(
     Ok((runner, false))
 }
 
+/// An operator reads all events of a Swarm (SPEC §7.1 `audit.list`), so none of them names
+/// another Swarm, or a session or credential that the events of another Swarm name too.
+fn of_one_swarm<S: FixtureStore>(h: &Harness<S>) -> R {
+    let store = h.service.store();
+    let mut of: BTreeMap<String, String> = BTreeMap::new();
+    for ((_, swarm, _, kind), (_, detail)) in store.audit_view().iter().zip(store.audit_details()) {
+        let Some(swarm) = swarm.as_ref().filter(|s| s.parse::<SwarmId>().is_ok()) else {
+            continue;
+        };
+        for word in detail.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            let named = if word.parse::<SwarmId>().is_ok() {
+                word
+            } else if word.parse::<CredentialId>().is_ok()
+                || word.parse::<swarm_kernel_core::ids::SessionId>().is_ok()
+            {
+                of.entry(word.to_owned()).or_insert_with(|| swarm.clone())
+            } else {
+                continue;
+            };
+            check(
+                &format!("the Swarm that {kind} names"),
+                named,
+                swarm.as_str(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn run_one<S: FixtureStore>(
     fixture: &Value,
     input: &Value,
@@ -1309,7 +1401,7 @@ fn run_one<S: FixtureStore>(
     for step in steps {
         let name = text(step, "name")?;
         let silent;
-        (runner, silent) = silent_step(runner, step)?;
+        (runner, silent) = silent_step(runner, step, &results)?;
         if silent {
             if let Some(w) = want.get(name) {
                 let e = Expect::new(w)?;
@@ -1418,6 +1510,7 @@ fn run_one<S: FixtureStore>(
         }
     }
     check_final(&mut runner.h, &exp)?;
+    of_one_swarm(&runner.h)?;
     check_handback_counts(&runner.h, &exp, &results)?;
     exp.finish()
 }

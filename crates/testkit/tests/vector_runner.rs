@@ -388,6 +388,8 @@ mod tests {
             table.is_sorted_by(|a, b| a < b),
             "one entry for a kind, in order"
         );
+        // `audit.list` shows every one, and a kind without its form would be damage.
+        assert!(table.iter().all(|k| swarm_kernel_core::shown::is_kind(k)));
         let mut listed = [&OTHER_EVENTS[..], &GIVEN_EVENTS].concat();
         listed.sort_unstable();
         assert_eq!(listed, table, "each kind gives a Swarm to somebody or not");

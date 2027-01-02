@@ -29,6 +29,7 @@ mod opening;
 mod operator;
 mod schema;
 mod sessions;
+mod shown;
 mod start;
 mod used;
 mod written;
@@ -71,13 +72,14 @@ use swarm_kernel_core::traits::{
 
 use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
 
-pub use leaked::{Shown, ShownCredential};
+pub use leaked::Shown;
 #[cfg(feature = "test-fixtures")]
 pub use logged::ends::{Ends, Giving, Silent};
 pub use opening::{OldLedger, OldSwarm, OldSwarms};
 pub use operator::{Holder, NobodysLeft};
 pub use schema::VERSION as SCHEMA_VERSION;
 pub use sessions::ShownSession;
+pub use swarm_kernel_core::shown::ShownCredential;
 
 /// An audit row as tests see it: `(at, swarm, delivery_id, kind)`.
 pub type AuditView = (u64, Option<String>, Option<String>, String);
@@ -743,6 +745,13 @@ impl SqliteStore {
         let mut store = Self::read_only(dir, faults)?;
         store.check_to_rotate()?;
         Ok(store)
+    }
+
+    /// As [`Self::open_read_only`], for a command that shows rows one by one and says what is
+    /// damaged of each: it asks nothing of any row, so it reads a ledger that no kernel would
+    /// serve. Only the schema has to be known.
+    pub fn open_to_look(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
+        Self::read_only(dir, faults)
     }
 
     /// The read-only connection, without a look at the rows.
@@ -3942,6 +3951,12 @@ impl SqliteStore {
         };
         (self.conn.progress_handler(1, Some(handler))).map_err(|e| sql_err(&e))?;
         Ok(count)
+    }
+
+    /// The statement that makes the rule against changes of audit events.
+    pub fn audit_rule(&self) -> Result<String, StoreError> {
+        let sql = "SELECT sql FROM sqlite_schema WHERE name = 'audit_no_update'";
+        (self.conn.query_row(sql, [], |r| r.get(0))).map_err(|e| sql_err(&e))
     }
 
     /// Runs `sql` on the own connection, past [`Self::write`]: a change that nothing announces, as

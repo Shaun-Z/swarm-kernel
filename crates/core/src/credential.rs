@@ -357,6 +357,11 @@ pub enum Revoke {
 /// The credential rows (SPEC §15.3).
 pub trait CredentialStore {
     fn credential(&self, id: &CredentialId) -> Result<Option<Credential>, StoreError>;
+    /// Whether the audit log says that credential `id` ended, although an older row that was put
+    /// back says that it is live (SPEC §15.11): every login with it is refused.
+    fn ended_in_log(&self, _id: &CredentialId) -> bool {
+        false
+    }
     /// The credential whose token hashes to `token_hash`, with the stored hash for
     /// the caller's constant-time comparison.
     fn credential_by_token(

@@ -856,6 +856,8 @@ mod tests {
         w.done("driver", "member.spawn", &p);
         w.done("operator", "intent.list", &swarm);
         w.done("operator", "approval.list", &swarm);
+        w.done("operator", "audit.list", &swarm);
+        w.done("operator", "credential.list", &swarm);
 
         // Sessions end, and one is opened for a member that only pulls.
         let p = json!({"swarm_id": ON, "session": w.session("bob"), "reason": "exited",
@@ -946,6 +948,10 @@ mod tests {
             // A lookup gives the result of the method that it names.
             let p: Value = serde_json::from_str(p).unwrap();
             let method = p["method"].as_str().unwrap_or(method);
+            // It shows everybody who may read it the whole trail (`EXT-PASEO.md` §15.12).
+            if method == "audit.list" {
+                continue;
+            }
             let mut d = Vec::new();
             differences(("answer", method), x, y, &mut d);
             for d in d {

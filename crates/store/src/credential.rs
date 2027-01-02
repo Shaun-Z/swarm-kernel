@@ -790,6 +790,10 @@ impl CredentialStore for SqliteStore {
         })
     }
 
+    fn ended_in_log(&self, id: &CredentialId) -> bool {
+        self.outdated.credential(id)
+    }
+
     fn credential_by_token(
         &self,
         token_hash: &[u8; 32],

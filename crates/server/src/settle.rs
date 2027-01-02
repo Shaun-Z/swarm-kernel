@@ -114,9 +114,10 @@ impl Unsettled {
 }
 
 /// Whether the request runs even if the leases of its Swarm could not lapse: it takes power away,
-/// and that must not depend on another write.
+/// and that must not depend on another write. Or it only shows what is stored.
 fn runs_anyway(params: &Params) -> bool {
     crate::damage::only_removes_power(params)
+        || crate::damage::is_diagnostic(params)
         || matches!(params, Params::MemberTerminate(p) if p.scope.0 == TerminateScope::One)
 }
 
@@ -242,7 +243,10 @@ impl<S: Store> Service<S> {
         new: bool,
         awaited: impl Fn(&SwarmId) -> bool,
     ) -> Vec<SwarmId> {
-        if self.unsettled.is_idle() && self.unsettled.failed.is_empty() {
+        // A diagnostic read shows what is stored and causes no write.
+        if crate::damage::is_diagnostic(params)
+            || self.unsettled.is_idle() && self.unsettled.failed.is_empty()
+        {
             return Vec::new();
         }
         let mut touched = self.touched(caller, params);

@@ -29,6 +29,7 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::LifecycleStore;
 use swarm_kernel_core::operator::{Auth, OperatorStore};
 use swarm_kernel_core::policy::Policy;
+use swarm_kernel_core::shown::ShownStore;
 use swarm_kernel_core::traits::{
     Actor, AuditEvent, AuthorityStore, Clock, ControlStore, DamageStore, DeliveryRecord,
     FaultInjector, LedgerStore, Lookups, MessageStore, MonoMs, OperationKey, OperationRecord,
@@ -37,6 +38,7 @@ use swarm_kernel_core::traits::{
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::ext_paseo::visible::{carries_extension, shown_of_stored};
+use swarm_kernel_proto::sealed::Key;
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire, SessionRef};
 
 use crate::caller::{Caller, ConnectionId};
@@ -79,6 +81,7 @@ pub trait Store:
     + AvailabilityStore
     + CredentialStore
     + DamageStore
+    + ShownStore
 {
 }
 impl<
@@ -93,7 +96,8 @@ impl<
         + ExtStore
         + OperatorStore
         + CredentialStore
-        + DamageStore,
+        + DamageStore
+        + ShownStore,
 > Store for T
 {
 }
@@ -295,6 +299,9 @@ pub struct Service<S: Store> {
     pub(crate) stranded: Vec<crate::methods::domain::Stranded>,
     /// The Swarms this process no longer serves (SPEC §15.11 "A damaged Swarm").
     pub(crate) damaged: crate::damage::Damaged,
+    /// The key of the sealed cursors, made when the first one is asked for. It is nowhere else,
+    /// so these cursors end with the process.
+    cursor_key: Option<Key>,
     #[cfg(feature = "test-fixtures")]
     pub selection_test: crate::methods::SelectionTest,
 }
@@ -350,6 +357,7 @@ impl<S: Store> Service<S> {
             waits_noted: self.waits_noted,
             stranded: self.stranded.clone(),
             damaged: self.damaged.clone(),
+            cursor_key: self.cursor_key.clone(),
             selection_test: self.selection_test.clone(),
         }
     }
@@ -616,6 +624,7 @@ impl<S: Store> Service<S> {
             waits_noted: false,
             stranded: Vec::new(),
             damaged: Default::default(),
+            cursor_key: None,
             #[cfg(feature = "test-fixtures")]
             selection_test: Default::default(),
         }
@@ -657,6 +666,16 @@ impl<S: Store> Service<S> {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The key of the cursors that hide their number.
+    pub(crate) fn cursor_key(&mut self) -> Result<Key, KernelError> {
+        if self.cursor_key.is_none() {
+            let mut key = [0; 32];
+            (self.random.fill(&mut key)).map_err(|_| KernelError::Internal)?;
+            self.cursor_key = Some(Key::new(key));
+        }
+        self.cursor_key.clone().ok_or(KernelError::Internal)
     }
 
     /// The effective wall clock: never earlier than a previous reading (ADR 034151 §4).
@@ -866,6 +885,8 @@ impl<S: Store> Service<S> {
             Params::IntentResolve(p) => self.intent_resolve(caller, p),
             Params::IntentList(p) => self.intent_list(caller, p),
             Params::ApprovalList(p) => self.approval_list(caller, p),
+            Params::AuditList(p) => self.audit_list(caller, p),
+            Params::CredentialList(p) => self.credential_list(caller, p),
             Params::MemberReset(p) => self.member_reset(caller, p),
             Params::MemberRelease(p) => self.member_release(caller, p),
             Params::CapabilityCheck(p) => self.capability_check(caller, p),
@@ -932,6 +953,21 @@ impl<S: Store> Service<S> {
             Ok(None) => Err(not_found()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The scope of a diagnostic read ([`Self::diagnostic`]): the caller has a grant for a Swarm
+    /// that is stored, whatever is damaged of it, and no other live operator has one. With two,
+    /// nobody can say whose it is, and neither sees anything.
+    pub(crate) fn in_scope_to_look(
+        &self,
+        caller: &Caller,
+        swarm: &SwarmId,
+    ) -> Result<(), KernelError> {
+        self.in_scope_to_end(caller, swarm)?;
+        if self.store.another_operator_has(swarm, caller.principal)? {
+            return Err(self.damaged(swarm, "grant"));
+        }
+        Ok(())
     }
 
     /// Notes that a stored message no longer fits `max_frame` (SPEC §7, 865d532).

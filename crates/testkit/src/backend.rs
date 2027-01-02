@@ -5,14 +5,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use serde_json::Value;
 use swarm_kernel_core::asked::Used;
 use swarm_kernel_core::authority::{AttachmentRecord, AuthorityRecord};
 use swarm_kernel_core::ext_paseo::switch::TransitionRecord;
-use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, OperatorId, SwarmId, TransitionId};
+use swarm_kernel_core::ids::{
+    CredentialId, DeliveryId, DriverId, HandbackId, MemberId, OperatorId, SwarmId, TransitionId,
+};
 use swarm_kernel_core::lineage::{Intent, IntentUpsert, LifecycleWrite, LineageMember, Proposal};
 use swarm_kernel_core::traits::{
-    DeliveryRecord, FaultInjector, OperationRecord, PolicyRecord, PrincipalRef, SessionRecord,
-    StoreError, SwarmRecord, WallMs,
+    Actor, DeliveryRecord, FaultInjector, OperationRecord, PolicyRecord, PrincipalRef,
+    SessionRecord, StoreError, SwarmRecord, WallMs,
 };
 use swarm_kernel_server::Store;
 pub use swarm_kernel_store::SqliteStore;
@@ -20,6 +23,59 @@ use swarm_kernel_store::{DB_FILE, points as sql_points};
 
 use crate::fakes::Failpoints;
 use crate::store::MemoryStore;
+
+/// An audit event of a fixture.
+#[derive(Clone, Debug)]
+pub struct SeededEvent {
+    pub at: WallMs,
+    pub swarm: Option<SwarmId>,
+    pub delivery: Option<DeliveryId>,
+    pub kind: String,
+    pub actor: Actor,
+    pub detail: String,
+}
+
+/// The column of an audit event, by the name of its field in `audit show`.
+fn event_column(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "at_ms" => "at",
+        "swarm_id" => "swarm",
+        "kind" => "kind",
+        "actor" => "actor",
+        "detail" => "detail",
+        "delivery_id" => "delivery_id",
+        _ => return None,
+    })
+}
+
+/// As [`event_column`] for `credential show`.
+fn credential_column(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "credential_id" => "credential_id",
+        "swarm_id" => "swarm_id",
+        "member_id" => "member",
+        "session_id" => "session_id",
+        "epoch" => "epoch",
+        "ceiling" => "ceiling",
+        "issued_by" => "issued_by",
+        "issued_at_ms" => "issued_at",
+        "expires_at_ms" => "expires_at",
+        "state" => "state",
+        "token_hash" => "token_hash",
+        _ => return None,
+    })
+}
+
+/// `value` in SQL: a number, a text, or `{"blob": "<text>"}`.
+fn literal(value: &Value) -> Result<String, String> {
+    let quoted = |t: &str| format!("'{}'", t.replace('\'', "''"));
+    match (value, value.get("blob").and_then(Value::as_str)) {
+        (Value::Number(n), _) => Ok(n.to_string()),
+        (Value::String(t), _) => Ok(quoted(t)),
+        (_, Some(t)) => Ok(format!("CAST({} AS BLOB)", quoted(t))),
+        _ => Err(format!("not a value of a column: {value}")),
+    }
+}
 
 /// Binds `session` at the epoch after its member's latest one, as the bind of an intent does.
 pub fn bind_session<S: Store>(
@@ -130,6 +186,18 @@ pub trait FixtureStore: Store + Sized {
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
     /// Makes a driver row of a Swarm unreadable.
     fn corrupt_driver_row(&mut self, swarm: &SwarmId) -> Result<(), String>;
+    /// Appends an audit event as it is.
+    fn seed_event(&mut self, e: SeededEvent) -> Result<(), String>;
+    /// Writes `value` over `field` of the newest audit event of `kind`, past every check.
+    /// The name of the field is that of `audit show`, and the value has to be damage there.
+    fn damage_event(&mut self, kind: &str, field: &str, value: &Value) -> Result<(), String>;
+    /// [`Self::damage_event`] for a credential and the fields of `credential show`.
+    fn damage_credential(
+        &mut self,
+        id: &CredentialId,
+        field: &str,
+        value: &Value,
+    ) -> Result<(), String>;
     /// Inserts a grant exactly as given (SPEC §12.4 fixtures).
     fn seed_grant(&mut self, g: &swarm_kernel_core::operator::Grant) -> Result<(), String>;
     /// Grants `swarm` to the stored principal `who`, as registration does.
@@ -294,6 +362,23 @@ impl FixtureStore for MemoryStore {
     fn corrupt_driver_row(&mut self, swarm: &SwarmId) -> Result<(), String> {
         MemoryStore::corrupt_driver_row(self, *swarm);
         Ok(())
+    }
+    fn seed_event(&mut self, e: SeededEvent) -> Result<(), String> {
+        MemoryStore::seed_event(self, e);
+        Ok(())
+    }
+    fn damage_event(&mut self, kind: &str, field: &str, _: &Value) -> Result<(), String> {
+        event_column(field).ok_or("no such field")?;
+        MemoryStore::damage_event(self, kind, field)
+    }
+    fn damage_credential(
+        &mut self,
+        id: &CredentialId,
+        field: &str,
+        _: &Value,
+    ) -> Result<(), String> {
+        credential_column(field).ok_or("no such field")?;
+        MemoryStore::damage_credential(self, id, field)
     }
     fn write_point(name: &str) -> Option<&'static str> {
         let sql = sql_point(name)?;
@@ -701,6 +786,54 @@ impl FixtureStore for SqliteStore {
         match self.change_silently(&sql).map_err(err)? {
             0 => Err("no driver row".to_owned()),
             _ => Ok(()),
+        }
+    }
+    fn seed_event(&mut self, e: SeededEvent) -> Result<(), String> {
+        let text = |t: Option<String>| t.map_or(Ok("NULL".into()), |t| literal(&Value::String(t)));
+        let sql = format!(
+            "INSERT INTO audit (at, swarm, delivery_id, kind, actor, detail)
+             VALUES ({}, {}, {}, {}, {}, {})",
+            e.at.0,
+            text(e.swarm.map(|s| s.to_string()))?,
+            text(e.delivery.map(|d| d.to_string()))?,
+            text(Some(e.kind))?,
+            text(Some(e.actor.to_string()))?,
+            text(Some(e.detail))?,
+        );
+        self.change_silently(&sql).map_err(err).map(drop)
+    }
+    fn damage_event(&mut self, kind: &str, field: &str, value: &Value) -> Result<(), String> {
+        let column = event_column(field).ok_or("no such field")?;
+        // The ledger takes no change of an event, so the rule goes for as long as this takes.
+        let rule = self.audit_rule().map_err(err)?;
+        self.change_silently("DROP TRIGGER audit_no_update")
+            .map_err(err)?;
+        let changed = self.change_silently(&format!(
+            "UPDATE audit SET {column} = {}
+             WHERE id = (SELECT max(id) FROM audit WHERE kind = {})",
+            literal(value)?,
+            literal(&Value::String(kind.to_owned()))?
+        ));
+        self.change_silently(&rule).map_err(err)?;
+        match changed.map_err(err)? {
+            1 => Ok(()),
+            n => Err(format!("{n} events of {kind}")),
+        }
+    }
+    fn damage_credential(
+        &mut self,
+        id: &CredentialId,
+        field: &str,
+        value: &Value,
+    ) -> Result<(), String> {
+        let column = credential_column(field).ok_or("no such field")?;
+        let sql = format!(
+            "UPDATE credentials SET {column} = {} WHERE credential_id = '{id}'",
+            literal(value)?
+        );
+        match self.change_silently(&sql).map_err(err)? {
+            1 => Ok(()),
+            n => Err(format!("{n} credentials {id}")),
         }
     }
     fn write_point(name: &str) -> Option<&'static str> {

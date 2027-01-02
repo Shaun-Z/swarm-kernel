@@ -168,7 +168,8 @@ mod tests {
         driver.occupancy driver.availability delivery.resolve swarm.list \
         operation.lookup driver.attach member.spawn member.approve member.reject \
         member.terminate lineage.get member.proposals driver.intents \
-        driver.intent_report intent.resolve intent.list approval.list member.reset member.release \
+        driver.intent_report intent.resolve intent.list approval.list audit.list credential.list member.reset \
+        member.release \
         driver.detach session.end session.open session.credential.issue \
         session.credential.revoke session.info session.members message.ack message.inbox \
         capability.check swarm.status";

@@ -1,4 +1,4 @@
-//! `principal rotate --leaked` (SPEC §12.2 "A leaked token") and `credential list`
+//! `principal rotate --leaked` (SPEC §12.2 "A leaked token") and `credential show`
 //! (SPEC §12.3): the end of every credential that whoever held a stolen token may have
 //! issued, and the list of all of them.
 
@@ -12,14 +12,13 @@ use swarm_kernel_core::credential::{
     CredentialState, EndCause, LEAKED_LISTED, Leaked, LeakedSwarm, NotCovered,
 };
 use swarm_kernel_core::delivery::DeliveryState;
-use swarm_kernel_core::ids::{
-    BindingKind, CredentialId, DriverId, Epoch, IntentId, MemberId, SessionId, SwarmId,
-};
+use swarm_kernel_core::ids::{BindingKind, DriverId, Epoch, IntentId, MemberId, SwarmId};
 use swarm_kernel_core::leaked::{
     self, Change, CredentialRow, DeliveryRow, Found, IntentRow, LastLease, MemberRow, Origin,
     ProposalRow, SessionRow, StoredForms, Theirs, WorkRow,
 };
 use swarm_kernel_core::lineage::{IntentState, IntentUpsert, LineageState, ProposalState};
+use swarm_kernel_core::shown::ShownCredential;
 use swarm_kernel_core::traits::{AuditEvent, FaultInjector, PrincipalRef, StoreError, WallMs};
 
 use crate::codec::{Flag, MAX_NUMBER, int, list_from, principal, sql_err, uint};
@@ -85,7 +84,7 @@ struct Ends {
 
 /// The state that the columns `at`, `at + 1` (`state_at`) and `at + 2` (`end_cause`) say
 /// together, or `None` when they contradict each other or one cannot be read.
-fn state(r: &rusqlite::Row<'_>, at: usize) -> Option<CredentialState> {
+pub(crate) fn state(r: &rusqlite::Row<'_>, at: usize) -> Option<CredentialState> {
     let time = |i: usize| {
         let ms = r.get::<_, i64>(i).ok().and_then(|v| uint(v).ok());
         ms.map(WallMs)
@@ -759,30 +758,7 @@ fn not_covered(
     Ok(())
 }
 
-/// A stored credential as far as its row can be read (`credential list`). A field that does
-/// not read as what it should be is `None` and named in `damaged`; what is stored there is
-/// left out, because it could be anything, also a token.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ShownCredential {
-    pub credential_id: Option<CredentialId>,
-    pub swarm: Option<SwarmId>,
-    pub member: Option<MemberId>,
-    pub session: Option<SessionId>,
-    pub epoch: Option<Epoch>,
-    /// Canonical JSON of a grant list, not checked here; `None` follows the member.
-    pub ceiling: Option<Vec<u8>>,
-    pub issued_by: Option<PrincipalRef>,
-    /// The issuer reads as one, but no stored principal has that ID.
-    pub issuer_unknown: bool,
-    pub issued_at: Option<WallMs>,
-    pub expires_at: Option<WallMs>,
-    /// With `ended_at` and `cause`, or none of them.
-    pub state: Option<CredentialState>,
-    /// The damaged fields, by the names of `credential list`.
-    pub damaged: Vec<&'static str>,
-}
-
-/// Which credentials `credential list` shows. A row whose field cannot be read passes the
+/// Which credentials `credential show` shows. A row whose field cannot be read passes the
 /// filter for it: it may be the one that is looked for.
 #[derive(Clone, Copy, Debug)]
 pub struct Shown {
@@ -813,24 +789,11 @@ impl SqliteStore {
     pub fn show_credentials(&self, which: &Shown) -> Result<Vec<ShownCredential>, StoreError> {
         let mut out = self.read(Of::Nobody("credential"), |c| {
             let stored = stored_ids(c)?;
-            let mut stmt = c
-                .prepare(concat!(
-                    "SELECT c.credential_id, c.swarm_id, c.member, c.session_id, c.epoch,
-                        c.ceiling, c.issued_by, c.issued_at, c.expires_at, c.state, c.state_at,
-                        c.end_cause,
-                        typeof(c.token_hash) = 'blob' AND length(c.token_hash) = 32,
-                        EXISTS (SELECT 1 FROM sessions AS s
-                            WHERE s.session_id = c.session_id AND s.member <> c.member)
-                        OR EXISTS (SELECT 1 FROM ",
-                    crate::live::past_rows!("c.session_id"),
-                    " AND s.member <> c.member)
-                     FROM credentials AS c NOT INDEXED"
-                ))
-                .map_err(|e| sql_err(&e))?;
+            let mut stmt = c.prepare(SHOWN).map_err(|e| sql_err(&e))?;
             let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
-                let shown = shown(r, &stored)?;
+                let shown = shown(r, |p| Ok(stored.contains(&principal(p))))?;
                 if which.takes(&shown) {
                     out.push(shown);
                 }
@@ -847,12 +810,7 @@ impl SqliteStore {
 
 impl Shown {
     fn takes(&self, c: &ShownCredential) -> bool {
-        let over = match c.state {
-            Some(CredentialState::Live) => c.expires_at.is_some_and(|e| self.now.0 >= e.0),
-            Some(_) => true,
-            None => false,
-        };
-        (self.all || !over)
+        (self.all || !c.is_over(self.now))
             && self.swarm.is_none_or(|s| c.swarm.is_none_or(|x| x == s))
             && self
                 .issuer
@@ -860,15 +818,43 @@ impl Shown {
     }
 }
 
-fn shown(r: &rusqlite::Row<'_>, stored: &BTreeSet<String>) -> Result<ShownCredential, StoreError> {
-    /// The text of column `i`, if it reads as `T`.
-    fn read<T: std::str::FromStr>(r: &rusqlite::Row<'_>, i: usize) -> Option<T> {
-        r.get::<_, String>(i).ok()?.parse().ok()
-    }
+/// The query for [`shown`], without its `WHERE`.
+pub(crate) const SHOWN: &str = concat!(
+    "SELECT c.credential_id, c.swarm_id, c.member, c.session_id, c.epoch,
+        c.ceiling, c.issued_by, c.issued_at, c.expires_at, c.state, c.state_at,
+        c.end_cause,
+        typeof(c.token_hash) = 'blob' AND length(c.token_hash) = 32,
+        EXISTS (SELECT 1 FROM sessions AS s
+            WHERE s.session_id = c.session_id AND s.member <> c.member)
+        OR EXISTS (SELECT 1 FROM ",
+    crate::live::past_rows!("c.session_id"),
+    " AND s.member <> c.member)
+     FROM credentials AS c NOT INDEXED"
+);
+
+/// When the credential was issued and when it ends, in the columns from `at` on. Neither counts
+/// when together they are no time that a credential can last.
+pub(crate) fn lasting(r: &rusqlite::Row<'_>, at: usize) -> (Option<WallMs>, Option<WallMs>) {
     let time = |i: usize| {
         let ms = r.get::<_, i64>(i).ok().and_then(|v| uint(v).ok());
         ms.map(WallMs)
     };
+    match (time(at), time(at.saturating_add(1))) {
+        (Some(from), Some(to)) if !swarm_kernel_core::credential::lasts(from, to) => (None, None),
+        times => times,
+    }
+}
+
+/// A row of [`SHOWN`]. `stored` says whether a principal with this ID is stored.
+pub(crate) fn shown(
+    r: &rusqlite::Row<'_>,
+    stored: impl FnOnce(&PrincipalRef) -> Result<bool, StoreError>,
+) -> Result<ShownCredential, StoreError> {
+    /// The text of column `i`, if it reads as `T`.
+    fn read<T: std::str::FromStr>(r: &rusqlite::Row<'_>, i: usize) -> Option<T> {
+        r.get::<_, String>(i).ok()?.parse().ok()
+    }
+    let (issued_at, expires_at) = lasting(r, 7);
     let flag = |i: usize| r.get::<_, Option<bool>>(i).map_err(|e| sql_err(&e));
     let mut c = ShownCredential {
         credential_id: read(r, 0),
@@ -880,24 +866,20 @@ fn shown(r: &rusqlite::Row<'_>, stored: &BTreeSet<String>) -> Result<ShownCreden
             .ok()
             .and_then(|v| Epoch::new(uint(v).ok()?).ok()),
         issued_by: r.get::<_, String>(6).ok().and_then(|t| issuer(&t)),
-        issued_at: time(7),
-        expires_at: time(8),
+        issued_at,
+        expires_at,
         ..ShownCredential::default()
     };
     let ceiling = r.get::<_, Vec<u8>>(5);
     let ceiling_read = ceiling.is_ok();
     c.ceiling = ceiling.ok().and_then(list_from);
-    c.issuer_unknown = c
-        .issued_by
-        .is_some_and(|p| !stored.contains(&principal(&p)));
+    c.issuer_unknown = match &c.issued_by {
+        Some(p) => !stored(p)?,
+        None => false,
+    };
     // Any text is a name of a member, so the session has to agree.
     if flag(13)? == Some(true) {
         c.member = None;
-    }
-    if let (Some(from), Some(to)) = (c.issued_at, c.expires_at)
-        && !swarm_kernel_core::credential::lasts(from, to)
-    {
-        (c.issued_at, c.expires_at) = (None, None);
     }
     c.state = state(r, 9);
     for (bad, field) in [

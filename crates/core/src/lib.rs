@@ -21,6 +21,7 @@ pub mod leaked;
 pub mod lineage;
 pub mod operator;
 pub mod policy;
+pub mod shown;
 pub mod traits;
 
 pub use error::{ErrorCode, KernelError};
