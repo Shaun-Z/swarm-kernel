@@ -4,7 +4,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, params};
 use swarm_kernel_core::ids::SwarmId;
 use swarm_kernel_core::shown::{
-    CredentialPage, EventPage, ShownCredential, ShownEvent, ShownStore, cut, is_kind, over,
+    BEHIND_CUT, CredentialPage, EventPage, ShownCredential, ShownEvent, ShownStore, cut, is_kind,
+    over,
 };
 use swarm_kernel_core::traits::{Actor, PrincipalRef, StoreError, WallMs};
 
@@ -127,8 +128,10 @@ impl ShownStore for SqliteStore {
             Some(i64::MIN) => return Ok(Vec::new()),
             Some(before) => before.saturating_sub(1),
         };
-        // One byte more, so that `cut` sees that the text goes on.
-        let bytes = count(which.detail.map_or(usize::MAX, |n| n.saturating_add(1)));
+        let bytes = which
+            .detail
+            .map_or(usize::MAX, |n| n.saturating_add(BEHIND_CUT));
+        let bytes = count(bytes);
         // The row itself says whose it is, not only the index.
         let sql = if which.swarm.is_some() {
             format!(

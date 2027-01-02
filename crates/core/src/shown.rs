@@ -99,15 +99,24 @@ pub fn is_kind(text: &str) -> bool {
         && (text.bytes()).all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-/// Cuts `text`, of which at least the first `limit` bytes are here, after at most `limit`
-/// bytes at a character boundary. `None` when that part is no UTF-8.
+/// How many bytes behind a cut [`cut`] has to see: the rest of the longest character.
+pub const BEHIND_CUT: usize = 3;
+
+/// Cuts `text` after at most `limit` bytes at a character boundary. Of a longer text at least
+/// the first `limit` + [`BEHIND_CUT`] bytes have to be here. `None` when what is shown, or the
+/// character that the cut divides, is no UTF-8.
 pub fn cut(text: &[u8], limit: usize) -> Option<&str> {
     let part = text.get(..limit).unwrap_or(text);
     match std::str::from_utf8(part) {
         Ok(whole) => Some(whole),
-        // Only the last character is not complete, because it goes on behind the cut.
-        Err(e) if e.error_len().is_none() && part.len() < text.len() => {
-            std::str::from_utf8(part.get(..e.valid_up_to())?).ok()
+        // Only the last character is not complete here. It has to go on behind the cut.
+        Err(e) if e.error_len().is_none() => {
+            let (shown, divided) = text.split_at_checked(e.valid_up_to())?;
+            let whole = match std::str::from_utf8(divided) {
+                Ok(rest) => !rest.is_empty(),
+                Err(e) => e.valid_up_to() > 0,
+            };
+            whole.then(|| std::str::from_utf8(shown).ok()).flatten()
         }
         Err(_) => None,
     }
@@ -176,5 +185,19 @@ mod tests {
         // Not complete without a cut, or wrong in the middle: damage.
         assert_eq!(cut(&[b'a', 0xc3], 5), None);
         assert_eq!(cut(&[b'a', 0xff, b'b', b'c'], 3), None);
+        // The cut divides what is no character, at each place.
+        assert_eq!(cut(b"a\xc3(", 2), None);
+        for (limit, bad) in [
+            (2, &b"a\xf0A"[..]),
+            (2, b"a\xf0\x9f"),
+            (3, b"a\xf0\x9fAA"),
+            (4, b"a\xf0\x9f\x98A"),
+            (4, b"a\xf0\x9f\x98"),
+            (2, b"a\xed\xa0\x80"),
+        ] {
+            assert_eq!(cut(bad, limit), None, "{bad:?} {limit}");
+        }
+        // What comes behind the divided character is not looked at.
+        assert_eq!(cut(b"a\xc3\xa9\xff", 2), Some("a"));
     }
 }

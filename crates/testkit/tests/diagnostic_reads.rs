@@ -17,7 +17,7 @@ mod tests {
     use swarm_kernel_proto::preauth::TokenVerifier as _;
     use swarm_kernel_server::auth::PrincipalVerifier;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
-    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_store::{Shown, SqliteStore};
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::harness::{Harness, Response};
     use swarm_kernel_testkit::store::MemoryStore;
@@ -473,6 +473,88 @@ mod tests {
             *(if usable { &mut in_ } else { &mut out }) += 1;
         }
         assert!(in_ >= 1 && out >= 10, "{in_} {out}");
+    }
+
+    /// Any text has the form of the name of a member, also a token. So the name of a credential is
+    /// shown only when its session says it, or, without a readable one, when the Swarm used it.
+    #[test]
+    fn a_member_that_nothing_confirms_is_not_shown() {
+        let lost = "sess_7ZZZZZZZZZZZZZZZZZZZZZZZZZ";
+        for (session, member, shown) in [
+            (ALICE, "alice", true),
+            (ALICE, "bob", false),
+            (ALICE, PASTED, false),
+            (lost, "alice", true),
+            (lost, "nobody", false),
+            (lost, PASTED, false),
+            ("no session", "alice", true),
+            ("no session", PASTED, false),
+        ] {
+            let mut h = harness::<SqliteStore>(16_384);
+            issue(&mut h, ALICE, HOUR);
+            raw(&h)
+                .execute(
+                    "UPDATE credentials SET session_id = ?1, member = ?2",
+                    [session, member],
+                )
+                .unwrap();
+            let p = json!({"swarm_id": SWARM, "all": true});
+            let list = read(&mut h, "credential.list", &p);
+            let e = &list["credentials"][0];
+            let store = h.service.store();
+            let all = Shown {
+                swarm: None,
+                issuer: None,
+                all: true,
+                now: WallMs(NOW),
+            };
+            let offline = store.show_credentials(&all).unwrap().remove(0);
+            let named = (e["damaged"].as_array().into_iter().flatten()).any(|f| f == "member_id");
+            assert_eq!(
+                e.get("member_id").is_some(),
+                shown,
+                "{session} {member} {e}"
+            );
+            assert_eq!(named, !shown, "{session} {member} {e}");
+            assert_eq!(offline.member.is_some(), shown, "{session} {member}");
+        }
+    }
+
+    /// The character that the end of a long detail divides is checked too.
+    #[test]
+    fn a_detail_that_ends_in_no_character_is_damaged() {
+        for (before, tail, good) in [
+            (2_047, "C3A9", true),
+            (2_047, "F041", false),
+            (2_047, "F0", false),
+            (2_046, "F09F41", false),
+            (2_045, "F09F9841", false),
+            (2_045, "F09F9880", true),
+            (2_048, "FF", true),
+        ] {
+            let mut h = harness::<SqliteStore>(16_384);
+            let sql = format!(
+                "INSERT INTO audit (at, swarm, kind, detail, actor) VALUES (5, '{SWARM}', 'a.test',
+                 CAST(x'{}{tail}' AS TEXT), 'kernel')",
+                "61".repeat(before)
+            );
+            raw(&h).execute(&sql, []).unwrap();
+            let list = read(
+                &mut h,
+                "audit.list",
+                &json!({"swarm_id": SWARM, "limit": 1}),
+            );
+            let e = &list["entries"][0];
+            let at = format!("{before} {tail}");
+            if good {
+                assert_eq!(e["detail"], "a".repeat(before), "{at}");
+                assert_eq!(e["detail_truncated"], true, "{at}");
+                assert!(e.get("damaged").is_none(), "{at}");
+            } else {
+                assert!(e.get("detail").is_none(), "{at}");
+                assert_eq!(e["damaged"], json!(["detail"]), "{at}");
+            }
+        }
     }
 
     /// The rows that a list leaves out because of their state stop the Swarm at the next start, and

@@ -678,7 +678,10 @@ impl ShownStore for MemoryStore {
             .filter(|(_, c)| c.swarm == which.swarm)
             .map(|(n, c)| {
                 let fields = t.damaged_credentials.get(&c.credential_id);
-                let bad = |field: &str| fields.is_some_and(|d| d.contains(field));
+                let unnamed = named_member(t, c).is_none();
+                let bad = |field: &str| {
+                    fields.is_some_and(|d| d.contains(field)) || field == "member_id" && unnamed
+                };
                 let shown = ShownCredential {
                     credential_id: (!bad("credential_id")).then_some(c.credential_id),
                     swarm: (!bad("swarm_id")).then_some(c.swarm),

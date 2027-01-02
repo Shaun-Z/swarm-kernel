@@ -824,11 +824,9 @@ pub(crate) const SHOWN: &str = concat!(
         c.ceiling, c.issued_by, c.issued_at, c.expires_at, c.state, c.state_at,
         c.end_cause,
         typeof(c.token_hash) = 'blob' AND length(c.token_hash) = 32,
-        EXISTS (SELECT 1 FROM sessions AS s
-            WHERE s.session_id = c.session_id AND s.member <> c.member)
-        OR EXISTS (SELECT 1 FROM ",
-    crate::live::past_rows!("c.session_id"),
-    " AND s.member <> c.member)
+        ",
+    crate::credential::member_named!(),
+    "
      FROM credentials AS c NOT INDEXED"
 );
 
@@ -877,8 +875,8 @@ pub(crate) fn shown(
         Some(p) => !stored(p)?,
         None => false,
     };
-    // Any text is a name of a member, so the session has to agree.
-    if flag(13)? == Some(true) {
+    // Any text is a name of a member, also a token, so another row has to say it too.
+    if flag(13)? != Some(true) {
         c.member = None;
     }
     c.state = state(r, 9);

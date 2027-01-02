@@ -16,6 +16,7 @@ mod tests {
     use swarm_kernel_core::ids::IntentId;
     use swarm_kernel_core::lineage::IntentState;
     use swarm_kernel_core::operator::gate_kind;
+    use swarm_kernel_core::shown::EventPage;
     use swarm_kernel_core::traits::Clock;
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::ext_paseo::switch::PlacementWire;
@@ -29,6 +30,10 @@ mod tests {
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
     use swarm_kernel_testkit::store::MemoryStore;
     use swarm_kernel_testkit::vectors::authority_harness;
+
+    /// The one method that shows the same with and without the echo: it gives the whole trail
+    /// of the Swarm (`EXT-PASEO.md` §15.12). [`whole_trail`] says so; no other is let off.
+    const WHOLE_TRAIL: &str = "audit.list";
 
     const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
     const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
@@ -338,7 +343,12 @@ mod tests {
             if !c.extension {
                 let answer = r.result.as_ref().ok();
                 let raw = String::from_utf8_lossy(&r.raw);
-                self.only_visible(method, p, &format!("{answer:?} {raw} {:?}", r.events));
+                let events = format!("{:?}", r.events);
+                if method == WHOLE_TRAIL {
+                    self.only_visible(method, p, &events);
+                } else {
+                    self.only_visible(method, p, &format!("{answer:?} {raw} {events}"));
+                }
                 if answer.is_some() {
                     let after = self.hidden();
                     let met = self.met.entry(method.to_owned()).or_default();
@@ -948,8 +958,12 @@ mod tests {
             // A lookup gives the result of the method that it names.
             let p: Value = serde_json::from_str(p).unwrap();
             let method = p["method"].as_str().unwrap_or(method);
-            // It shows everybody who may read it the whole trail (`EXT-PASEO.md` §15.12).
-            if method == "audit.list" {
+            // Two histories have two trails. What every connection gets of one: `whole_trail`.
+            if method == WHOLE_TRAIL {
+                for answer in [x, y] {
+                    let entries = answer["answer"]["result"]["entries"].as_array();
+                    assert!(entries.is_some_and(|e| !e.is_empty()), "{name}: {answer}");
+                }
                 continue;
             }
             let mut d = Vec::new();
@@ -976,6 +990,38 @@ mod tests {
         }
         assert!(found.is_empty(), "{} not named: {found:#?}", found.len());
         all
+    }
+
+    /// `audit.list` leaves out nothing that is stored for the Swarm, and a connection without
+    /// the echo gets the same entries as one with it. Gives the entries.
+    fn whole_trail<S: FixtureStore>(w: &mut World<S>) -> Vec<Value> {
+        let [without, with] = [false, true].map(|echo| {
+            let c = w.who("operator", echo);
+            let (mut all, mut p) = (Vec::new(), json!({"swarm_id": ON, "limit": 20}));
+            loop {
+                let r = w.ask(&c, WHOLE_TRAIL, &p).result.unwrap();
+                all.extend(r["entries"].as_array().unwrap().iter().cloned());
+                match r.get("next_cursor") {
+                    Some(next) => p["cursor"] = next.clone(),
+                    None => break all,
+                }
+            }
+        });
+        assert_eq!(without, with);
+        let stored = w.h.service.store().event_page(&EventPage {
+            swarm: Some(w.h.swarm),
+            before: None,
+            limit: usize::MAX,
+            detail: None,
+        });
+        let stored: Vec<_> = (stored.unwrap().into_iter())
+            .map(|e| (json!(e.kind), json!(e.detail)))
+            .collect();
+        let got: Vec<_> = (with.iter())
+            .map(|e| (e["kind"].clone(), e["detail"].clone()))
+            .collect();
+        assert_eq!(got, stored);
+        with
     }
 
     fn session_id(member: &str) -> String {
@@ -1987,6 +2033,18 @@ mod tests {
         assert!(!all.is_empty());
         assert!(all.iter().all(|i| i["origin"] != "placement"), "{all:#?}");
         let mut set = compare(&a, &b, &named);
+        whole_trail(&mut a);
+        let trail = whole_trail(&mut b);
+        for kind in [
+            "shadow.window.opened",
+            "swarm.mode.begin",
+            "swarm.mode.commit",
+            "placement.change",
+        ] {
+            assert!(trail.iter().any(|e| e["kind"] == kind), "{kind}");
+        }
+        let (hidden, seen) = (b.hidden(), intent_ids(&json!(trail).to_string()));
+        assert!(hidden.keys().any(|id| seen.contains(id)), "{seen:?}");
         let (methods, events) = of_the_schemas();
         for w in [&a, &b] {
             let refused: Vec<&(String, Value)> = w

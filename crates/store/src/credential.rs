@@ -19,7 +19,7 @@ use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, SessionRecord, StoreEr
 use crate::codec::{corrupt, int, list_from, list_text, missing, parse, principal, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
-use crate::live::{self, To, past_rows};
+use crate::live::{self, To};
 use crate::{
     AuditCtx, SqliteStore, live_principal_in, parse_principal, points, principal_in,
     principal_live_in, push_audit, record_operation,
@@ -572,18 +572,25 @@ fn session_over(
     }
 }
 
-/// Whether the member of the credential `c` is a name that the audit may show
-/// ([`CredentialStore::named_member`]).
-const MEMBER_NAMED: &str = concat!(
-    "COALESCE(
+/// Whether the member of the credential `c` is a name that somebody may see
+/// ([`CredentialStore::named_member`]): in the audit, and in the lists of credentials.
+macro_rules! member_named {
+    () => {
+        concat!(
+            "COALESCE(
     (SELECT s.member = c.member FROM sessions AS s
         WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id),
     (SELECT s.member = c.member FROM ",
-    past_rows!("c.session_id"),
-    " AND s.swarm_id = c.swarm_id),
+            $crate::live::past_rows!("c.session_id"),
+            " AND s.swarm_id = c.swarm_id),
     EXISTS (SELECT 1 FROM used_members AS u
         WHERE u.swarm_id = c.swarm_id AND u.member_id = c.member))"
-);
+        )
+    };
+}
+pub(crate) use member_named;
+
+const MEMBER_NAMED: &str = member_named!();
 
 /// Writes the event of the credential in `row`, whose time had passed at `expires_at` before
 /// the write that noticed it. The rest of the row need not be readable.

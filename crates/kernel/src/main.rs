@@ -942,17 +942,20 @@ fn credentials(
         Ok(p @ (PrincipalRef::Operator(_) | PrincipalRef::Driver(_))) => Ok(p),
         _ => Err("--issuer is not the ID of an operator or a driver".to_owned()),
     });
-    let which = Shown {
-        swarm: swarm.transpose()?,
-        issuer: issuer.transpose()?,
-        all,
-        now: os::now(),
-    };
+    let (swarm, issuer) = (swarm.transpose()?, issuer.transpose()?);
     let (store, _lock) = open_beside_damage(home)?.map_err(opening)?;
     let mut service = local_service(store);
     service
         .mark_damaged()
         .map_err(|e| format!("the ledger cannot be read ({})", e.code().as_str()))?;
+    // `usable` goes by the same reading of the clock.
+    let now = service.observe_wall();
+    let which = Shown {
+        swarm,
+        issuer,
+        all,
+        now,
+    };
     let store = service.store();
     let shown = store.at_one_commit(|| {
         let rows = store.show_credentials(&which)?;
