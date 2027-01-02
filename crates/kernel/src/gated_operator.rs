@@ -352,7 +352,7 @@ fn end_credential(
             7,
             "approval_required",
             format!(
-                "{cause} Credential {id} has ended. Run swarm-kernel session list and swarm-kernel credential list to look for other sessions or credentials. Use swarm-kernel credential issue for a new approval."
+                "{cause} Credential {id} has ended. Run swarm-kernel session list, and swarm-kernel credential list with --token-file and --swarm, to look for other sessions or credentials. Use swarm-kernel credential issue for a new approval."
             ),
         )
     } else {
@@ -731,7 +731,7 @@ fn gated_refusal(call: &GatedCall, refusal: &Refusal) -> Failure {
         (_, Some(Reason::SwarmExists), GatedTarget::Create) => format!("A Swarm already has that identity. {unchanged} {inspect}"),
         (_, Some(Reason::TransitionInProgress), _) => format!("{unchanged} Wait for the authority change to finish. Run swarm-kernel status before making and approving a new request."),
         (_, Some(Reason::NotKernelAuthority), _) => format!("{unchanged} Use the tool that manages this Swarm's external authority."),
-        (_, Some(Reason::CredentialLimit), _) => format!("{unchanged} Run swarm-kernel credential list and use credential revoke on a credential no longer needed, then run the command again for a new approval."),
+        (_, Some(Reason::CredentialLimit), _) => format!("{unchanged} Run swarm-kernel credential list with --token-file and --swarm, and use credential revoke on a credential no longer needed, then run the command again for a new approval."),
         (_, Some(Reason::NotLive | Reason::CeilingExceeds | Reason::BindingKindUndeclared), GatedTarget::Open(..) | GatedTarget::Issue(..)) =>
             format!("{unchanged} {inspect}"),
         (_, Some(Reason::PlanInvalid | Reason::PlanIncomplete | Reason::GeneratedMemberInPolicy | Reason::ReplayKeyInUse | Reason::MemberExists), GatedTarget::Create) =>
@@ -786,7 +786,7 @@ fn unknown(call: &GatedCall) -> Failure {
             "Run swarm-kernel policy get before starting another policy change."
         }
         (_, GatedTarget::Open(..) | GatedTarget::Issue(..)) => {
-            "Run swarm-kernel session list and swarm-kernel credential list before issuing another credential."
+            "Run swarm-kernel session list, and swarm-kernel credential list with --token-file and --swarm, before issuing another credential."
         }
         _ => "Run swarm-kernel approvals list to see what still waits for a decision.",
     };

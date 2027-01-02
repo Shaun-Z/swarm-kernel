@@ -30,6 +30,7 @@ use swarm_kernel_core::credential::Leaked;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId};
 use swarm_kernel_core::operator::GrantId;
+use swarm_kernel_core::shown::EventPage;
 use swarm_kernel_core::traits::PrincipalStore;
 use swarm_kernel_proto::SUPPORTED_VERSIONS;
 use swarm_kernel_proto::envelope::parse_params;
@@ -391,7 +392,21 @@ fn run(inv: Invocation) -> Result<(), String> {
                 .map_err(|e| swarm_kernel::downgrade::kernel_err(&e))?;
             emit(&serde_json::to_value(record).map_err(|_| "cannot encode the record")?)
         }
-        Command::Credentials { swarm, issuer, all } => {
+        Command::AuditShow {
+            swarm,
+            limit,
+            before,
+        } => {
+            let page = EventPage {
+                swarm,
+                before,
+                limit,
+                detail: None,
+            };
+            reading::audit_show(inv.home.as_deref(), &page, &mut std::io::stdout().lock())
+                .map_err(|e| e.to_string())
+        }
+        Command::CredentialShow { swarm, issuer, all } => {
             credentials(&home::resolve(inv.home.as_deref())?, swarm, issuer, all)
         }
         Command::Sessions { swarm } => sessions(&home::resolve(inv.home.as_deref())?, &swarm),
@@ -910,7 +925,7 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
 
 const STDOUT_FAILED: &str = "cannot write the token to stdout";
 
-/// `credential list` (SPEC §12.3): every credential, of a ledger that a kernel would serve,
+/// `credential show` (SPEC §12.3): every credential, of a ledger that a kernel would serve,
 /// from one commit. It changes nothing, and no damaged row hides one.
 fn credentials(
     home: &Path,
@@ -941,13 +956,18 @@ fn credentials(
     let store = service.store();
     let shown = store.at_one_commit(|| {
         let rows = store.show_credentials(&which)?;
-        let entries = rows.into_iter().map(|c| leaked::entry(&service, c));
-        Ok::<Vec<Value>, StoreError>(entries.collect())
+        let entries = rows.into_iter().map(|c| {
+            let entry = service
+                .credential_entry(c)
+                .map_err(|_| StoreError::Unavailable)?;
+            serde_json::to_value(entry).map_err(|_| StoreError::Unavailable)
+        });
+        entries.collect::<Result<Vec<Value>, StoreError>>()
     });
     let shown = shown
         .and_then(|r| r)
         .map_err(|_| "the ledger cannot be read".to_owned())?;
-    emit(&json!({ "credentials": shown }))
+    print_escaped(&json!({ "credentials": shown }))
 }
 
 /// `session list` (SPEC §12.3), of a ledger that a kernel would serve. Changes nothing.

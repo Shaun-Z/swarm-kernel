@@ -9,12 +9,16 @@ use swarm_kernel_client::tools::message_key;
 use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::ids::OperatorId;
 use swarm_kernel_core::lineage::{ProposalState, SpawnReason};
+use swarm_kernel_proto::credential::CredentialListParams;
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::wire::MessageIdWire;
 
 use crate::approvals_list::{array, bad_answer, pages};
 use crate::cli::{OperatorRead, OperatorReadCall};
 use crate::online_operator::{Failure, ask, connect, emit, report, socket_target};
+
+/// As many credentials as a page can have.
+const CREDENTIALS: u16 = CredentialListParams::MAX_LIMIT;
 
 pub fn run(home: Option<&str>, call: OperatorReadCall) -> ExitCode {
     match execute(home, &call) {
@@ -33,6 +37,8 @@ impl OperatorRead {
             Self::Intents(..) => Method::IntentList,
             Self::Messages(_) => Method::MessageList,
             Self::Message(_) => Method::MessageGet,
+            Self::Audit(_) => Method::AuditList,
+            Self::Credentials(..) => Method::CredentialList,
         }
     }
 }
@@ -64,6 +70,11 @@ fn execute(home: Option<&str>, call: &OperatorReadCall) -> Result<(Value, u8), F
         OperatorRead::Members(swarm) => (json!({"swarm_id": swarm.to_string()}), None),
         OperatorRead::Message(id) => (json!({"message_id": id}), None),
         OperatorRead::Messages(params) => (json!(params), None),
+        OperatorRead::Audit(params) => (json!(params), None),
+        OperatorRead::Credentials(swarm, all) => (
+            json!({"swarm_id": swarm.to_string(), "all": all, "limit": CREDENTIALS}),
+            Some("credentials"),
+        ),
     };
     if let Some(rows) = rows {
         let Value::Object(params) = params else {
@@ -83,6 +94,7 @@ fn execute(home: Option<&str>, call: &OperatorReadCall) -> Result<(Value, u8), F
                     message_keys(message)?;
                 }
             }
+            Method::AuditList => drop(array(&result, "entries")?),
             _ => {}
         }
         Ok((Value::Object(result), 0))
@@ -111,7 +123,8 @@ fn collect_pages(
             .remove("incomplete")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if first.is_none() {
+        // `usable` is that of the time of its page, so the time of the last one counts.
+        if first.is_none() || method == Method::CredentialList {
             page.remove(field);
             first = Some(page);
         }
@@ -127,6 +140,11 @@ fn collect_pages(
         && rows
             .iter()
             .any(|row| row.get("damaged").and_then(Value::as_bool) == Some(true));
+    if method == Method::CredentialList {
+        // The kernel promises no order. One that does not say which it is comes first.
+        let text = |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
+        rows.sort_by_cached_key(|row| (text(row, "member_id"), text(row, "credential_id")));
+    }
     output.insert(field.into(), json!(rows));
     let status = match result {
         Err(error) => {

@@ -12,6 +12,7 @@ use swarm_kernel_core::ids::{
     CredentialId, DeliveryId, IntentId, MemberId, ProposalId, SwarmId, ThreadId,
 };
 use swarm_kernel_core::lineage::{IntentState, ProposalState};
+use swarm_kernel_proto::audit::AuditListParams;
 use swarm_kernel_proto::handshake::PrincipalKind;
 use swarm_kernel_proto::text::{Cursor, Digest, Positive, Str};
 use swarm_kernel_proto::{lifecycle, wire};
@@ -25,7 +26,7 @@ pub enum Ledger {
 
 /// Every command of the binary. [`parse`] refuses one that is not here, so a test that
 /// goes through this list misses none.
-pub const COMMANDS: [(&str, Ledger); 54] = [
+pub const COMMANDS: [(&str, Ledger); 57] = [
     ("serve", Ledger::Opens),
     ("status", Ledger::No),
     ("version", Ledger::No),
@@ -40,7 +41,10 @@ pub const COMMANDS: [(&str, Ledger); 54] = [
     ("principal rotate", Ledger::Opens),
     ("principal revoke", Ledger::Opens),
     ("principal list", Ledger::Opens),
-    ("credential list", Ledger::Opens),
+    ("audit list", Ledger::No),
+    ("audit show", Ledger::Opens),
+    ("credential list", Ledger::No),
+    ("credential show", Ledger::Opens),
     ("credential revoke", Ledger::No),
     ("credential issue", Ledger::Opens),
     ("approvals list", Ledger::No),
@@ -137,8 +141,15 @@ pub enum Command {
         leaked: bool,
     },
     List,
-    /// `credential list` (SPEC §12.3).
-    Credentials {
+    /// `audit show` (SPEC §12.3).
+    AuditShow {
+        swarm: Option<SwarmId>,
+        limit: usize,
+        /// Only events with a lower number.
+        before: Option<i64>,
+    },
+    /// `credential show` (SPEC §12.3).
+    CredentialShow {
         swarm: Option<String>,
         issuer: Option<String>,
         /// Also those that have ended.
@@ -247,6 +258,10 @@ pub enum OperatorRead {
     Intents(SwarmId, Option<IntentState>),
     Messages(wire::MessageListParams),
     Message(wire::MessageIdWire),
+    /// One page of `audit.list`.
+    Audit(AuditListParams),
+    /// All pages of `credential.list`; `true` also shows those that have ended.
+    Credentials(SwarmId, bool),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -337,7 +352,8 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let (sub, opts) = words.split_first().ok_or("missing principal subcommand")?;
             (Some(*sub), opts)
         }
-        "credential" | "policy" | "approvals" | "member" | "delivery" | "intent" | "message" => {
+        "audit" | "credential" | "policy" | "approvals" | "member" | "delivery" | "intent"
+        | "message" => {
             let (sub, opts) = words
                 .split_first()
                 .ok_or_else(|| format!("missing {command} subcommand"))?;
@@ -397,9 +413,9 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             (command, sub, w),
             ("operator", _, "--new-recovery-code")
                 | ("principal", Some("rotate" | "revoke"), "--leaked")
-                | ("credential", Some("list"), "--all")
-                | ("credential", Some("revoke" | "issue"), "--text")
-                | ("approvals", Some("list"), "--text")
+                | ("credential", Some("list" | "show"), "--all")
+                | ("credential", Some("list" | "revoke" | "issue"), "--text")
+                | ("approvals" | "audit", Some("list"), "--text")
                 | (
                     "member",
                     Some(
@@ -443,8 +459,9 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             !flag
         })
         .collect();
-    // No command has two of them.
-    if let [flag, _, ..] = flags[..] {
+    if let Some(flag) = (flags.iter().enumerate())
+        .find_map(|(n, flag)| flags.get(..n)?.contains(flag).then_some(flag))
+    {
         return Err(format!("{flag} is repeated"));
     }
     // The options that may come more than once.
@@ -827,9 +844,45 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 action,
             })
         }
+        ("audit", Some("list")) => {
+            allow(&["--token-file", "--swarm", "--limit", "--cursor"])?;
+            Command::OperatorRead(OperatorReadCall {
+                token_file: operator_token_file(get("--token-file"))?,
+                text: flags.contains(&"--text"),
+                read: audit_read(get)?,
+            })
+        }
+        ("audit", Some("show")) => {
+            allow(&["--swarm", "--limit", "--before"])?;
+            let limit = get("--limit").map_or(Ok(AUDIT_DEFAULT), |n| n.parse());
+            let before = get("--before").map(|n| n.parse::<i64>()).transpose();
+            Command::AuditShow {
+                swarm: get("--swarm")
+                    .map(|id| id.parse())
+                    .transpose()
+                    .map_err(|_| "invalid --swarm ID")?,
+                limit: limit
+                    .ok()
+                    .filter(|n| (1..=AUDIT_MAX).contains(n))
+                    .ok_or(format!("give --limit from 1 to {AUDIT_MAX}"))?,
+                before: before
+                    .ok()
+                    .filter(|n| n.is_none_or(|n| n >= 1))
+                    .ok_or("give --before the id of an event")?,
+            }
+        }
+        ("audit", Some(other)) => return Err(format!("unknown audit subcommand {other}")),
         ("credential", Some("list")) => {
+            allow(&["--token-file", "--swarm"])?;
+            Command::OperatorRead(OperatorReadCall {
+                token_file: operator_token_file(get("--token-file"))?,
+                text: flags.contains(&"--text"),
+                read: OperatorRead::Credentials(required_swarm(&get)?, flags.contains(&"--all")),
+            })
+        }
+        ("credential", Some("show")) => {
             allow(&["--swarm", "--issuer"])?;
-            Command::Credentials {
+            Command::CredentialShow {
                 swarm: get("--swarm"),
                 issuer: get("--issuer"),
                 all: !flags.is_empty(),
@@ -1072,6 +1125,32 @@ fn operator_read(
     Ok(read)
 }
 
+/// How many events `audit show` shows (SPEC §12.3).
+const AUDIT_DEFAULT: usize = 50;
+const AUDIT_MAX: usize = 1_000;
+
+fn required_swarm(get: &impl Fn(&str) -> Option<String>) -> Result<SwarmId, String> {
+    let swarm = get("--swarm").ok_or("--swarm is required")?;
+    swarm.parse().map_err(|_| "invalid --swarm ID".to_owned())
+}
+
+fn audit_read(get: impl Fn(&str) -> Option<String>) -> Result<OperatorRead, String> {
+    let limit = get("--limit")
+        .map(|value| value.parse::<u16>())
+        .transpose()
+        .ok()
+        .filter(|n| n.is_none_or(|n| (1..=AuditListParams::MAX_LIMIT).contains(&n)))
+        .ok_or("give --limit from 1 to 200")?;
+    Ok(OperatorRead::Audit(AuditListParams {
+        swarm_id: Str(required_swarm(&get)?),
+        limit,
+        cursor: get("--cursor")
+            .map(Cursor::try_from)
+            .transpose()
+            .map_err(|_| "invalid --cursor")?,
+    }))
+}
+
 fn operator_token_file(path: Option<String>) -> Result<PathBuf, String> {
     let path = PathBuf::from(path.ok_or("--token-file is required")?);
     if !path.is_absolute() {
@@ -1280,10 +1359,10 @@ mod tests {
             assert_eq!(p(args).unwrap().command, Command::Revoke { id, leaked });
         }
         assert_eq!(
-            p(&["credential", "list", "--all", "--issuer", "drv_x"])
+            p(&["credential", "show", "--all", "--issuer", "drv_x"])
                 .unwrap()
                 .command,
-            Command::Credentials {
+            Command::CredentialShow {
                 swarm: None,
                 issuer: Some("drv_x".into()),
                 all: true
@@ -1302,8 +1381,8 @@ mod tests {
             &["principal", "create", "--kind", "operator", "--leaked"],
             &["principal", "rotate", "--id", "op_x", "--all"],
             &["principal", "list", "--all"],
-            &["credential", "list", "--all", "--all"],
-            &["credential", "list", "--id", "x"],
+            &["credential", "show", "--all", "--all"],
+            &["credential", "show", "--id", "x"],
             &["credential", "end"],
             &["credential"],
         ] {
@@ -1620,6 +1699,98 @@ mod tests {
         }
     }
 
+    /// SPEC §12.3: `list` asks the kernel and needs a token file, `show` reads the ledger. Nobody
+    /// who forgets the token file gets the other one.
+    #[test]
+    fn list_asks_the_kernel_and_show_reads_the_ledger() {
+        let swarm = "swarm_0123456789ABCDEFGHJKMNPQRS";
+        // `/name` is not an absolute path on Windows.
+        let file = if cfg!(windows) { r"C:\op" } else { "/op" };
+        let list = |command: &str, more: &[&str]| {
+            let words = [command, "list", "--token-file", file, "--swarm", swarm];
+            p(&[&words, more].concat()).map(|i| i.command)
+        };
+        let show = |command: &str, more: &[&str]| {
+            p(&[&[command, "show"], more].concat()).map(|i| i.command)
+        };
+        let read = |command: Result<Command, String>| match command {
+            Ok(Command::OperatorRead(call)) => call,
+            other => panic!("{other:?}"),
+        };
+        let call = read(list(
+            "audit",
+            &["--limit", "200", "--cursor", "AAAA", "--text"],
+        ));
+        assert!(call.text && call.token_file == std::path::Path::new(file));
+        let OperatorRead::Audit(params) = call.read else {
+            panic!("audit");
+        };
+        assert_eq!(params.limit, Some(200));
+        assert!(params.cursor.is_some());
+        for both in [["--text", "--all"], ["--all", "--text"]] {
+            let call = read(list("credential", &both));
+            assert!(call.text && matches!(call.read, OperatorRead::Credentials(_, true)));
+        }
+        let call = read(list("credential", &[]));
+        assert!(!call.text && matches!(call.read, OperatorRead::Credentials(_, false)));
+        let audit = |swarm, limit, before| {
+            Ok(Command::AuditShow {
+                swarm,
+                limit,
+                before,
+            })
+        };
+        assert_eq!(show("audit", &[]), audit(None, 50, None));
+        let all = ["--swarm", swarm, "--limit", "1000", "--before", "1"];
+        assert_eq!(
+            show("audit", &all),
+            audit(Some(swarm.parse().unwrap()), 1_000, Some(1))
+        );
+        for (command, more) in [
+            ("audit", &["--before", "7"][..]),
+            ("audit", &["--all"]),
+            ("audit", &["--limit", "0"]),
+            ("audit", &["--limit", "201"]),
+            ("audit", &["--cursor", "not a cursor"]),
+            ("audit", &["--text", "--text"]),
+            ("credential", &["--issuer", "drv_x"]),
+            ("credential", &["--limit", "5"]),
+            ("credential", &["--cursor", "AAAA"]),
+            ("credential", &["--all", "--text", "--all"]),
+        ] {
+            assert!(list(command, more).is_err(), "{command} {more:?}");
+        }
+        for (command, more) in [
+            ("audit", &["--text"][..]),
+            ("audit", &["--token-file", file]),
+            ("audit", &["--cursor", "AAAA"]),
+            ("audit", &["--limit", "0"]),
+            ("audit", &["--limit", "1001"]),
+            ("audit", &["--before", "x"]),
+            ("audit", &["--before", "0"]),
+            ("audit", &["--before", "-1"]),
+            ("audit", &["--swarm", "x"]),
+            ("audit", &["--all"]),
+            ("credential", &["--text"]),
+            ("credential", &["--token-file", file]),
+            ("credential", &["--cursor", "AAAA"]),
+            ("credential", &["--limit", "5"]),
+        ] {
+            assert!(show(command, more).is_err(), "{command} {more:?}");
+        }
+        for command in ["audit", "credential"] {
+            for words in [
+                &["--swarm", swarm][..],
+                &[],
+                &["--token-file", file],
+                &["--token-file", "op", "--swarm", swarm],
+            ] {
+                let given = p(&[&[command, "list"], words].concat());
+                assert!(given.is_err(), "{command} {words:?}");
+            }
+        }
+    }
+
     /// Every name in the list is a command. That every command is in the list needs no
     /// test: `parse` refuses the others.
     #[test]
@@ -1649,6 +1820,12 @@ mod tests {
         let member = "worker";
         let cases: &[(&str, &[&str], Method)] = &[
             ("approvals list", &[], Method::ApprovalList),
+            ("audit list", &["--swarm", swarm], Method::AuditList),
+            (
+                "credential list",
+                &["--swarm", swarm, "--all"],
+                Method::CredentialList,
+            ),
             (
                 "swarm create",
                 &["--file", "/definition"],

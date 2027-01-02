@@ -794,7 +794,7 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------ `--leaked` and `credential list`
+    // ------------------------------------------------ `--leaked` and `credential show`
 
     const PASTED: &str = "S3cretS3cretS3cretS3cretS3cretS3cretS3cret0";
     const HASH: &str = "abababababababababababababababababababababababababababababababab";
@@ -823,7 +823,7 @@ mod tests {
     }
 
     fn list(home: &Home, more: &[&str]) -> Vec<Value> {
-        let (done, out, err) = home.run(&[&["credential", "list"], more].concat());
+        let (done, out, err) = home.run(&[&["credential", "show"], more].concat());
         assert!(done, "{err}");
         for secret in [PASTED, &HASH[2..]] {
             assert!(!out.contains(secret) && !err.contains(secret), "{out}{err}");
@@ -894,7 +894,7 @@ mod tests {
                     "1 credential(s) that others issued for its sessions",
                     "2. Give the driver its new token",
                     "end that access first",
-                    "credential list",
+                    "credential show",
                 ] {
                     assert!(err.contains(words), "{words}: {err}");
                 }
@@ -987,7 +987,7 @@ mod tests {
         for args in [
             &["principal", "rotate", "--leaked", "--id", DRV][..],
             &["principal", "rotate", "--id", DRV],
-            &["credential", "list"],
+            &["credential", "show"],
         ] {
             let (done, _, err) = home.run(args);
             assert!(!done && err.contains("integrity check"), "{args:?}: {err}");

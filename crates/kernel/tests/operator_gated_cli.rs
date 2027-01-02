@@ -286,7 +286,7 @@ mod tests {
         let list = answer(
             command(
                 &pair.home.path,
-                &["credential", "list", "--swarm", &pair.swarm],
+                &["credential", "show", "--swarm", &pair.swarm],
             ),
             0,
         );

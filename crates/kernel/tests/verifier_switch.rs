@@ -556,6 +556,8 @@ mod tests {
             ),
             ("operator", "intent.list", of),
             ("operator", "approval.list", of),
+            ("operator", "audit.list", of),
+            ("operator", "credential.list", of),
             ("operator", "member.reset", |w| {
                 json!({"swarm_id": SWARM, "member_id": "kid", "expected_session": w.session("kid"),
                     "replay_key": w.op(), "operation_id": w.op()})
@@ -1322,8 +1324,10 @@ mod tests {
     ];
 
     /// What answers and changes nothing.
-    const ONLY_ANSWERS: [&str; 22] = [
+    const ONLY_ANSWERS: [&str; 24] = [
         "approval.list",
+        "audit.list",
+        "credential.list",
         "driver.intents",
         "driver.lease",
         "driver.occupancy",
@@ -1695,9 +1699,24 @@ mod tests {
                     "driver.occupancy",
                     "driver.reconcile",
                 ];
-                assert!(rest.contains(&method), "{method}: {r}");
+                // Diagnostic reads of one Swarm work beside damage too (SPEC §15.11, Q1/C5).
+                let diagnostic = ["audit.list", "credential.list"];
+                assert!(
+                    rest.contains(&method) || diagnostic.contains(&method),
+                    "{method}: {r}"
+                );
                 if method == "driver.lease" {
                     assert_eq!(r["leases"], json!([]));
+                }
+                if method == "credential.list" {
+                    assert!(
+                        r["credentials"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .all(|c| c["usable"] == json!(false)),
+                        "{r}"
+                    );
                 }
             }
         }

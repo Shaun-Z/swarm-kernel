@@ -759,7 +759,7 @@ mod tests {
             .unwrap();
 
         let list = |more: &[&str]| {
-            let (ok, v) = home.cli(&[&["credential", "list"], more].concat());
+            let (ok, v) = home.cli(&[&["credential", "show"], more].concat());
             assert!(ok, "{v}");
             v["credentials"].as_array().unwrap().clone()
         };
@@ -2272,7 +2272,7 @@ mod tests {
         assert_eq!(left["proposals"], json!([]));
         let lineage = op.call("lineage.get", of.clone()).unwrap();
         assert_eq!(lineage["members"], json!([]));
-        let (_, listed) = home.cli(&["credential", "list", "--issuer", &driver_id]);
+        let (_, listed) = home.cli(&["credential", "show", "--issuer", &driver_id]);
         assert_eq!(listed["credentials"], json!([]));
         // What the thief leased, as the table of §12.2 says it.
         let sent = op.call("message.list", of.clone()).unwrap();

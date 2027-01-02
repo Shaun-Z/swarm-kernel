@@ -16,7 +16,7 @@ use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Cursor, Digest, Positive, Str, Uint53};
 use swarm_kernel_proto::wire::SessionRef;
 
-use crate::cli::{OperatorAction, OperatorCall, OperatorChange};
+use crate::cli::{OperatorAction, OperatorCall};
 use crate::home;
 
 pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(30);
@@ -28,10 +28,7 @@ const ORIGIN_TIME: Duration = Duration::from_secs(1);
 pub fn run(home_path: Option<&str>, call: OperatorCall) -> ExitCode {
     match execute(home_path, &call) {
         Ok((answer, status)) => {
-            let changes = !matches!(
-                call.action,
-                OperatorAction::PolicyGet { .. } | OperatorAction::Change(OperatorChange::Stop)
-            );
+            let changes = !matches!(call.action, OperatorAction::PolicyGet { .. });
             emit(answer, status, call.text, changes)
         }
         Err(error) => report(Err(error), call.text, false),
@@ -464,7 +461,7 @@ impl Failure {
         Self::new(
             5,
             "outcome_unknown",
-            "The kernel may have revoked the credentials. Run swarm-kernel credential list.",
+            "The kernel may have revoked the credentials. Run swarm-kernel credential list with --token-file and --swarm.",
         )
     }
 

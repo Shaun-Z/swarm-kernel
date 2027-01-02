@@ -49,7 +49,7 @@ printf '%s\n' '{"to":"alice","summary":"Answer","body":"Yes."}' |
 swarm-kernel agent inbox --credential-file "$demo/alice/credential"
 ```
 
-To keep Bob's session but renew its credential, approve `credential issue` and rename its complete output over the old file. A running `mcp` process reads the replacement when it needs to authenticate again. Use the old `credential_id` returned by `session open` or listed by `credential list` to revoke the old token.
+To keep Bob's session but renew its credential, approve `credential issue` and rename its complete output over the old file. A running `mcp` process reads the replacement when it needs to authenticate again. Use the old `credential_id` returned by `session open` or listed by `credential list --token-file "$demo/operator" --swarm "$swarm"` to revoke the old token.
 
 ```sh
 swarm-kernel credential issue --token-file "$demo/operator" --swarm "$swarm" --member bob --out "$demo/bob/next"
@@ -65,6 +65,20 @@ Swarm and `swarm status --swarm <id>` to see its current sessions.
 `message list --swarm <id> --limit 20` shows one page of messages. Use
 `--cursor` with its `next_cursor` and the same options to read the next page.
 `intent list --swarm <id>` shows the IDs of lifecycle work.
+
+Two more commands show what happened while the kernel runs:
+
+```sh
+swarm-kernel audit list --token-file "$demo/operator" --swarm "$swarm" --text
+swarm-kernel credential list --token-file "$demo/operator" --swarm "$swarm" --all --text
+```
+
+`audit list` shows the last events of the Swarm, the newest first: who did what,
+and when. Use `--cursor` with its `next_cursor` for older ones. `credential list`
+shows every credential and whether it works now (`usable`). Both also answer when
+records of the Swarm are damaged. Without a kernel, or for all Swarms, the owner
+of the kernel home uses `audit show` and `credential show`. They read the ledger
+and take no token.
 
 `swarm stop --swarm <id>` stops generated members and turns off automatic
 spawn approvals when the policy can be updated. The command reads the policy

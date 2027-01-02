@@ -1,25 +1,26 @@
-//! `swarm show` and `swarm receipt show` (SPEC §12.3 and EXT-PASEO §12.5, "Reading without a kernel"): two
-//! commands that a program runs while the kernel cannot run. They read the ledger on a
-//! read-only connection in one read transaction, and every refusal starts with a stable
-//! code.
+//! `swarm show`, `swarm receipt show` (SPEC §12.3 and EXT-PASEO §12.5, "Reading without a
+//! kernel") and `audit show` (SPEC §12.3): commands that somebody runs while the kernel cannot
+//! run. They read the ledger on a read-only connection in one read transaction, and every refusal
+//! starts with a stable code.
 
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{HandbackId, NodeId, SwarmId};
+use swarm_kernel_core::shown::{EventPage, ShownEvent, ShownStore as _};
 use swarm_kernel_core::traits::NoFaults;
 use swarm_kernel_proto::ext_paseo::handback::{MAX_RECEIPT_SHOW_BYTES, MAX_SWARM_SHOW_BYTES};
 use swarm_kernel_server::{Config, Service};
 use swarm_kernel_store::{OpenError, SqliteStore};
 
 use crate::home::{self, Lock, LockState};
-use crate::{downgrade, os};
+use crate::{downgrade, os, summary};
 
-/// Why one of the two commands printed nothing: a row of the table in SPEC §12.3.
+/// Why one of these commands printed nothing: a row of the table in SPEC §12.3.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// `<code>: <text>`.
@@ -111,6 +112,40 @@ pub fn receipt_show(home: Option<&str>, id: &str, out: &mut dyn Write) -> Result
     print(serde_json::to_value(record), MAX_RECEIPT_SHOW_BYTES, out)
 }
 
+/// Prints the events of `page`, the newest first, beside a running `serve` too. No value in the
+/// ledger stops it, because it is for finding out what happened to one that no kernel serves. A
+/// lock that was free is held until the output is written.
+pub fn audit_show(
+    home: Option<&str>,
+    page: &EventPage,
+    out: &mut dyn Write,
+) -> Result<(), Refusal> {
+    let (home, _lock) = enter(home)?;
+    let store =
+        SqliteStore::open_to_look(&home, Arc::new(NoFaults)).map_err(|e| open_refusal(&e))?;
+    let shown = (store.event_page(page)).map_err(|e| kernel_refusal(&KernelError::from(e)))?;
+    let entries: Vec<Value> = shown.into_iter().map(event).collect();
+    writeln!(out, "{}", summary::escaped(&json!({ "entries": entries })))
+        .and_then(|()| out.flush())
+        .map_err(|_| refusal("output_failed", "cannot write to stdout"))
+}
+
+/// An entry of `audit show`. A field that is absent and not in `damaged` is not stored.
+fn event(e: ShownEvent) -> Value {
+    let fields = [
+        ("id", Some(json!(e.number))),
+        ("at_ms", e.at.map(|at| json!(at.0))),
+        ("swarm_id", e.swarm.map(|s| json!(s.to_string()))),
+        ("delivery_id", e.delivery.map(|d| json!(d.to_string()))),
+        ("kind", e.kind.map(|k| json!(k))),
+        ("actor", e.actor.map(|a| json!(a.to_string()))),
+        ("detail", e.detail.map(|d| json!(d))),
+        ("damaged", (!e.damaged.is_empty()).then(|| json!(e.damaged))),
+    ];
+    let stored = (fields.into_iter()).filter_map(|(name, value)| Some((name.to_owned(), value?)));
+    Value::Object(stored.collect())
+}
+
 /// The checked home, and its instance lock unless another process holds it.
 fn enter(home: Option<&str>) -> Result<(PathBuf, Option<Lock>), Refusal> {
     let unusable = |e: String| refusal("home_unusable", e);
@@ -167,8 +202,6 @@ fn print(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
